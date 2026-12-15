@@ -146,6 +146,10 @@ pub struct DispatchBridgeRuntime {
   cancels: Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>>,
   // P0-3: single-flight guard for outbox flush passes.
   outbox_flushing: Arc<AtomicBool>,
+  // Acked (or possibly-acked, response lost) tasks dropped without
+  // executing: (task_id, epoch) to release via the next poll so they do
+  // not lock the lease. Cleared when the Worker confirms ack_released_ids.
+  pending_ack_releases: StdMutex<Vec<(String, u64)>>,
 }
 
 impl DispatchBridgeRuntime {
@@ -156,6 +160,7 @@ impl DispatchBridgeRuntime {
       generation: AtomicU64::new(0),
       cancels: Arc::new(StdMutex::new(HashMap::new())),
       outbox_flushing: Arc::new(AtomicBool::new(false)),
+      pending_ack_releases: StdMutex::new(Vec::new()),
     })
   }
 
@@ -353,7 +358,11 @@ impl Client {
         .get("message")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown error");
-      return Err(format!("派活服务器 {status}: {msg}"));
+      // Carry the machine error code (e.g. route_not_found vs
+      // task_not_found) so callers can distinguish a missing route
+      // (old Worker / wrong address) from a missing task.
+      let code = value.get("error").and_then(|v| v.as_str()).unwrap_or("");
+      return Err(format!("派活服务器 {status} [{code}]: {msg}"));
     }
     Ok(value)
   }
@@ -473,7 +482,8 @@ fn append_dispatch_log(
 // ---- P0-3 result outbox -------------------------------------------------
 // A finished task's report is written to <app-data>/dispatch-outbox/ first
 // (one file per task, tmp+rename), then sent; the file is deleted only when
-// the Worker definitively settles it (applied, or stale/already_terminal).
+// the Worker definitively settles it (applied, or a terminal reason:
+// stale/already_terminal/late_window_expired/not_running/not_found).
 // The worker loop flushes leftovers single-flight, including at startup, so
 // a crash/network outage after execution no longer strands the result until
 // lease expiry. Entries never contain the token: the current config's token
@@ -546,7 +556,7 @@ async fn send_result_once(client: &Client, entry: &OutboxEntry) -> SendOutcome {
             .and_then(|r| r.as_str())
             .unwrap_or("unknown")
             .to_string();
-          if matches!(reason.as_str(), "stale" | "already_terminal" | "not_found") {
+          if matches!(reason.as_str(), "stale" | "already_terminal" | "not_found" | "late_window_expired" | "not_running") {
             // Loud: our result was discarded (superseded epoch or the task
             // already reached a terminal state). Settled, do not resend.
             eprintln!(
@@ -725,11 +735,18 @@ async fn report_result(
 
 enum AckOutcome {
   Acked,
-  /// Old Worker without the ack endpoint (404): legacy single-phase claim.
+  /// Old Worker without the ack route (404 route_not_found only): legacy
+  /// single-phase claim. A 404 task_not_found is NOT legacy: the task is
+  /// gone (or the address points at another queue) and must not execute.
   Legacy,
-  /// Ack definitively failed: drop the task WITHOUT reporting cancelled;
-  /// the Worker reclaims and requeues it after its ack window (~30s).
+  /// Ack definitively rejected (409/401/403/task_not_found): drop without
+  /// executing and without reporting cancelled.
   Drop(String),
+  /// Ack outcome unknown (timeout/network after retries): the ack may
+  /// have landed. Drop without executing, but queue an explicit release
+  /// on the next poll; an acked-but-dropped task otherwise locks its
+  /// lease because the unacked reclaim no longer applies.
+  DropAmbiguous(String),
 }
 
 async fn ack_task(client: &Client, task_id: &str, epoch: u64) -> AckOutcome {
@@ -749,24 +766,30 @@ async fn ack_task(client: &Client, task_id: &str, epoch: u64) -> AckOutcome {
       }
       Ok(v) => {
         if attempt == 2 {
-          return AckOutcome::Drop(format!(
+          // 200 without ok==true: cannot prove the ack landed.
+          return AckOutcome::DropAmbiguous(format!(
             "ack 响应 ok!=true ok={:?}",
             v.get("ok")
           ));
         }
       }
       Err(e) => match http_status_of(&e) {
-        Some(404) => return AckOutcome::Legacy,
+        // Only a missing ROUTE means old Worker. task_not_found means the
+        // task is gone / wrong queue: never execute.
+        Some(404) if e.contains("[route_not_found]") => return AckOutcome::Legacy,
+        Some(404) => return AckOutcome::Drop(e),
         // Explicit rejection (stale epoch / already claimed / bad token):
         // retrying cannot succeed, drop now.
         Some(401) | Some(403) | Some(409) | Some(410) => return AckOutcome::Drop(e),
-        _ if attempt == 2 => return AckOutcome::Drop(e),
+        // Timeout/network/5xx after retries: ack may have landed and the
+        // idempotent re-ack (already_acked) never got through. Ambiguous.
+        _ if attempt == 2 => return AckOutcome::DropAmbiguous(e),
         _ => {}
       },
     }
     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
   }
-  AckOutcome::Drop("ack retries exhausted".to_string())
+  AckOutcome::DropAmbiguous("ack retries exhausted".to_string())
 }
 
 async fn execute_task(
@@ -814,7 +837,18 @@ async fn execute_task(
       }
       AckOutcome::Drop(e) => {
         eprintln!(
-          "[dispatch] task={task_id} epoch={epoch} dropped: ack failed ({e}); Worker will reclaim/requeue"
+          "[dispatch] task={task_id} epoch={epoch} dropped: ack rejected ({e}); not executing"
+        );
+        return;
+      }
+      AckOutcome::DropAmbiguous(e) => {
+        // Ack may have landed: release explicitly on the next poll so the
+        // task requeues now instead of locking its lease.
+        if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
+          pending.push((task_id.clone(), epoch));
+        }
+        eprintln!(
+          "[dispatch] task={task_id} epoch={epoch} dropped: ack outcome unknown ({e}); release queued for next poll"
         );
         return;
       }
@@ -826,9 +860,15 @@ async fn execute_task(
     }
   }
   if runtime.generation.load(Ordering::SeqCst) != gen_id {
-    // Stopped/reconfigured during ack: acked but not executed. Drop without
-    // a cancelled report; the Worker reclaims after its ack/lease window.
-    eprintln!("[dispatch] task={task_id} dropped post-ack: stale generation");
+    // Stopped/reconfigured during ack: acked but not executed. The unacked
+    // reclaim no longer applies, so queue an explicit release for the
+    // next poll (new generation) instead of locking the lease.
+    if let Some(epoch) = epoch_opt {
+      if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
+        pending.push((task_id.clone(), epoch));
+      }
+    }
+    eprintln!("[dispatch] task={task_id} dropped post-ack: stale generation; release queued");
     return;
   }
   let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -1055,6 +1095,15 @@ async fn run_dispatch_worker(
       .lock()
       .map(|m| m.keys().cloned().collect())
       .unwrap_or_default();
+    let ack_release_ids: Vec<Value> = runtime
+      .pending_ack_releases
+      .lock()
+      .map(|v| {
+        v.iter()
+          .map(|(id, epoch)| json!({ "id": id, "epoch": epoch, "instance_id": boot_id() }))
+          .collect()
+      })
+      .unwrap_or_default();
     let mut claimed_task = false;
     match client
       .post(
@@ -1064,6 +1113,7 @@ async fn run_dispatch_worker(
           "claim": can_claim,
           "ack_required": true,
           "instance_id": boot_id(),
+          "ack_release_ids": ack_release_ids,
         }),
       )
       .await
@@ -1095,6 +1145,13 @@ async fn run_dispatch_worker(
           s.last_poll_at_ms = Some(now_ms());
           s.last_error = None;
         });
+        if let Some(released) = value.get("ack_released_ids").and_then(|v| v.as_array()) {
+          let done: std::collections::HashSet<&str> =
+            released.iter().filter_map(|v| v.as_str()).collect();
+          if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
+            pending.retain(|(id, _)| !done.contains(id.as_str()));
+          }
+        }
         if let Some(cancel_ids) = value.get("cancel_ids").and_then(|v| v.as_array()) {
           if let Ok(mut map) = runtime.cancels.lock() {
             for id in cancel_ids.iter().filter_map(|v| v.as_str()) {

@@ -138,6 +138,8 @@ const APP_COMMANDS: &[&str] = &[
   "delete_im_channel",
   "get_dispatch_status",
   "save_dispatch_config",
+  "get_autostart_enabled",
+  "set_autostart_enabled",
   "start_wechat_ilink_qr_login",
   "poll_wechat_ilink_qr_login",
   "fetch_openai_models",
