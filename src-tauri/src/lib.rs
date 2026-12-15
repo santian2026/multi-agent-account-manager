@@ -1873,6 +1873,69 @@ async fn save_dispatch_config(
   }
 }
 
+/// 开机自启：Rust 侧驱动 tauri-plugin-autostart（Windows 写 HKCU Run，
+/// currentUser 免管理员，启动参数 --hidden 隐藏到托盘），不引 JS 包。
+/// 返回系统注册的实际状态。
+#[tauri::command]
+async fn get_autostart_enabled(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看开机自启状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use tauri_plugin_autostart::ManagerExt;
+    app
+      .autolaunch()
+      .is_enabled()
+      .map_err(|e| format!("读取开机自启状态失败: {e}"))
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = app;
+    Err("开机自启仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改开机自启".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use tauri_plugin_autostart::ManagerExt;
+    let manager = app.autolaunch();
+    if enabled {
+      manager
+        .enable()
+        .map_err(|e| format!("启用开机自启失败: {e}"))?;
+    } else {
+      manager
+        .disable()
+        .map_err(|e| format!("关闭开机自启失败: {e}"))?;
+    }
+    // Persist intent only after the OS registration succeeded; startup
+    // reconcile rewrites the registration from this intent every boot.
+    mgr.set_autostart_intent(enabled).await?;
+    manager
+      .is_enabled()
+      .map_err(|e| format!("读取开机自启状态失败: {e}"))
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, enabled);
+    Err("开机自启仅支持桌面端".to_string())
+  }
+}
+
 #[tauri::command]
 async fn start_wechat_ilink_qr_login(
   webview: tauri::Webview,
@@ -2987,7 +3050,11 @@ pub fn run() {
   let builder = tauri::Builder::default();
 
   #[cfg(desktop)]
-  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+    // Autostart relaunch (--hidden) while already running: stay in tray.
+    if args.iter().any(|a| a == "--hidden") {
+      return;
+    }
     if let Some(win) = app.get_window("main") {
       let _ = win.unminimize();
       let _ = win.show();
@@ -3000,7 +3067,11 @@ pub fn run() {
   #[cfg(desktop)]
   let builder = builder
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-    .plugin(tauri_plugin_dialog::init());
+    .plugin(tauri_plugin_dialog::init())
+    .plugin(tauri_plugin_autostart::init(
+      tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+      Some(vec!["--hidden"]),
+    ));
 
   #[cfg(mobile)]
   let builder = builder.plugin(platform::mobile::init());
@@ -3012,7 +3083,24 @@ pub fn run() {
       let app_data_dir = app.path().app_data_dir()?;
       #[cfg(desktop)]
       migrate_legacy_app_data(&app_data_dir);
+      #[cfg(desktop)]
+      dispatch_bridge::init_boot_state(&app_data_dir);
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
+      #[cfg(desktop)]
+      {
+        // Reconcile OS autostart registration with stored intent on every
+        // boot: rewrites the exe path (portable dir may have moved).
+        use tauri_plugin_autostart::ManagerExt;
+        let manager = app.handle().autolaunch();
+        let res = if session_mgr.autostart_intent() {
+          manager.enable()
+        } else {
+          manager.disable()
+        };
+        if let Err(e) = res {
+          eprintln!("[autostart] reconcile failed: {e}");
+        }
+      }
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -3037,6 +3125,7 @@ pub fn run() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
             "tray_quit" => {
               QUIT_REQUESTED.store(true, Ordering::SeqCst);
+              dispatch_bridge::mark_pending_exit_reason("user_quit");
               app_handle.exit(0);
             }
             _ => {}
@@ -3058,10 +3147,12 @@ pub fn run() {
         });
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
+        let start_hidden = std::env::args().any(|a| a == "--hidden");
         let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
           .inner_size(1240.0, 800.0)
-          .min_inner_size(760.0, 520.0);
+          .min_inner_size(760.0, 520.0)
+          .visible(!start_hidden);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -3356,6 +3447,8 @@ pub fn run() {
       delete_im_channel,
       get_dispatch_status,
       save_dispatch_config,
+      get_autostart_enabled,
+      set_autostart_enabled,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
     ])
@@ -3363,6 +3456,10 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        #[cfg(desktop)]
+        if let Ok(dir) = app_handle.path().app_data_dir() {
+          dispatch_bridge::write_exit_marker(&dir);
+        }
         extensions::on_app_exit();
         singbox_sidecar::shutdown_all();
       }

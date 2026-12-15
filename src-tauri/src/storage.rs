@@ -593,6 +593,10 @@ pub struct McpToolTestResult {
 pub struct AppSettings {
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
+  // 开机自启意图（默认关）：每次启动按此 reconcile 系统注册（HKCU Run），
+  // 治便携版挪目录后注册路径失效。实际注册由 tauri-plugin-autostart 驱动。
+  #[serde(default)]
+  pub autostart_enabled: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -651,6 +655,7 @@ impl Default for AppSettings {
   fn default() -> Self {
     Self {
       minimize_to_tray: true,
+      autostart_enabled: false,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,

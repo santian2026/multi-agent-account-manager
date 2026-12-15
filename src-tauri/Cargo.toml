@@ -41,6 +41,7 @@ tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"]
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
 open = "5"
 xcap = "0.8"
 enigo = "0.6"

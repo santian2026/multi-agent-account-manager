@@ -146,6 +146,8 @@
     "allow-delete-im-channel",
     "allow-get-dispatch-status",
     "allow-save-dispatch-config",
+    "allow-get-autostart-enabled",
+    "allow-set-autostart-enabled",
     "allow-start-wechat-ilink-qr-login",
     "allow-poll-wechat-ilink-qr-login",
     "allow-fetch-openai-models",

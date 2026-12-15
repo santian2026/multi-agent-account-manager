@@ -7,10 +7,12 @@
 use crate::providers::ProviderId;
 use crate::session_manager::SessionManager;
 use crate::storage::{DispatchBridgeConfig, DispatchBridgeStatus, ImChannelReplyMode};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{oneshot, watch, Semaphore};
@@ -18,6 +20,106 @@ use tokio::sync::{oneshot, watch, Semaphore};
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const TASK_TIMEOUT: Duration = Duration::from_secs(840); // < Worker 租约 900s
 const MAX_CONCURRENT: usize = 2;
+/// P0-3: result reports time out at 10s (was 20s); the outbox covers the rest.
+const RESULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// P0-3: outbox entries older than this are abandoned (Worker lease long gone).
+const OUTBOX_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Watchdog restart backoff schedule; at most this many restarts per fault run.
+const WATCHDOG_DELAYS_SECS: [u64; 5] = [2, 5, 15, 30, 60];
+/// A worker run at least this long counts as stable and resets the counter.
+const WATCHDOG_STABLE_SECS: u64 = 600;
+
+// ---- process boot identity / exit marker (heartbeat status + prev_exit) ----
+static BOOT_ID: OnceLock<String> = OnceLock::new();
+static STARTED_AT_MS: OnceLock<u64> = OnceLock::new();
+static PREV_EXIT: OnceLock<Value> = OnceLock::new();
+static PENDING_EXIT_REASON: StdMutex<Option<String>> = StdMutex::new(None);
+static WATCHDOG_RESTARTS: AtomicU64 = AtomicU64::new(0);
+
+/// One uuid per process: poll `instance_id` and heartbeat `boot_id` share it.
+fn boot_id() -> &'static str {
+  BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn started_at_ms() -> u64 {
+  *STARTED_AT_MS.get_or_init(now_ms)
+}
+
+/// Atomic JSON write: tmp file in the same dir + rename over the target.
+fn write_json_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
+  if let Some(dir) = path.parent() {
+    std::fs::create_dir_all(dir)?;
+  }
+  static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+  let seq = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+  let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+  std::fs::write(&tmp, serde_json::to_string(value).unwrap_or_default())?;
+  match std::fs::rename(&tmp, path) {
+    Ok(()) => Ok(()),
+    Err(e) => {
+      let _ = std::fs::remove_file(&tmp);
+      Err(e)
+    }
+  }
+}
+
+fn exit_marker_path(app_data_dir: &Path) -> PathBuf {
+  app_data_dir.join("exit-marker.json")
+}
+
+/// Called once at startup (lib.rs setup, desktop): read the previous run's
+/// exit marker into `prev_exit`, then stamp this run as "running" so a
+/// crash/kill (no clean-exit write) is visible to the next boot.
+pub fn init_boot_state(app_data_dir: &Path) {
+  let _ = boot_id();
+  let started = started_at_ms();
+  let prev = match std::fs::read_to_string(exit_marker_path(app_data_dir)) {
+    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+      Ok(v) if v.get("reason").and_then(|r| r.as_str()) == Some("running") => json!({
+        "reason": "crash_or_kill",
+        "boot_id": v.get("boot_id").cloned().unwrap_or(Value::Null),
+        "started_at_ms": v.get("started_at_ms").cloned().unwrap_or(Value::Null),
+      }),
+      Ok(v) => v,
+      Err(_) => json!({ "reason": "marker_unreadable" }),
+    },
+    Err(_) => Value::Null, // first run (or marker deleted): unknown, say so
+  };
+  let _ = PREV_EXIT.set(prev);
+  let _ = write_json_atomic(
+    &exit_marker_path(app_data_dir),
+    &json!({
+      "reason": "running",
+      "boot_id": boot_id(),
+      "started_at_ms": started,
+    }),
+  );
+}
+
+/// Record why this process is about to exit (user_quit / update / ...);
+/// the RunEvent::Exit handler persists it via write_exit_marker.
+pub fn mark_pending_exit_reason(reason: &str) {
+  if let Ok(mut slot) = PENDING_EXIT_REASON.lock() {
+    *slot = Some(reason.to_string());
+  }
+}
+
+pub fn write_exit_marker(app_data_dir: &Path) {
+  let reason = PENDING_EXIT_REASON
+    .lock()
+    .ok()
+    .and_then(|mut slot| slot.take())
+    .unwrap_or_else(|| "normal_exit".to_string());
+  let _ = write_json_atomic(
+    &exit_marker_path(app_data_dir),
+    &json!({
+      "reason": reason,
+      "boot_id": boot_id(),
+      "started_at_ms": started_at_ms(),
+      "exited_at_ms": now_ms(),
+    }),
+  );
+}
 
 fn now_ms() -> u64 {
   SystemTime::now()
@@ -42,6 +144,8 @@ pub struct DispatchBridgeRuntime {
   generation: AtomicU64,
   // task_id -> cancel sender for in-flight tasks (filled by worker, fired on cancel_ids)
   cancels: Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>>,
+  // P0-3: single-flight guard for outbox flush passes.
+  outbox_flushing: Arc<AtomicBool>,
 }
 
 impl DispatchBridgeRuntime {
@@ -51,6 +155,7 @@ impl DispatchBridgeRuntime {
       stop_tx: StdMutex::new(None),
       generation: AtomicU64::new(0),
       cancels: Arc::new(StdMutex::new(HashMap::new())),
+      outbox_flushing: Arc::new(AtomicBool::new(false)),
     })
   }
 
@@ -111,21 +216,67 @@ impl DispatchBridgeRuntime {
       s.state_label = "正在连接派活服务器...".to_string();
       s.last_error = None;
     });
-    let runtime = Arc::clone(self);
     let runtime_sup = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      let join = tauri::async_runtime::spawn(async move {
-        run_dispatch_worker(runtime, mgr, app, cfg, gen_id, stop_rx).await;
-      });
-      if let Err(e) = join.await {
-        // Worker panicked: report fault honestly instead of假活 connected.
-        eprintln!("[dispatch] worker panicked gen={gen_id}: {e}");
+      // Watchdog: a panicked worker restarts with backoff 2/5/15/30/60s,
+      // at most 5 restarts per fault run; a run stable >= 10min resets the
+      // counter. Normal return (stop / reconfigure / invalid config) never
+      // restarts. Status reports the fault honestly while backing off.
+      let mut restarts: usize = 0;
+      loop {
+        let run_started = std::time::Instant::now();
+        let join = tauri::async_runtime::spawn(run_dispatch_worker(
+          Arc::clone(&runtime_sup),
+          Arc::clone(&mgr),
+          app.clone(),
+          cfg.clone(),
+          gen_id,
+          stop_rx.clone(),
+        ));
+        let panic_msg = match join.await {
+          Ok(()) => return, // clean stop / superseded generation
+          Err(e) => format!("{e}"),
+        };
+        if runtime_sup.generation.load(Ordering::SeqCst) != gen_id || *stop_rx.borrow() {
+          return; // stopped/reconfigured while panicking: not our restart
+        }
+        if run_started.elapsed() >= Duration::from_secs(WATCHDOG_STABLE_SECS) {
+          restarts = 0;
+        }
+        if restarts >= WATCHDOG_DELAYS_SECS.len() {
+          eprintln!("[dispatch] worker panicked gen={gen_id}, watchdog exhausted: {panic_msg}");
+          runtime_sup.set_status(gen_id, |s| {
+            s.running = false;
+            s.connected = false;
+            s.state_label = "派活桥接故障（自动重启已用尽，请重新保存配置）".to_string();
+            s.last_error = Some(format!("worker panic: {panic_msg}"));
+          });
+          return;
+        }
+        let delay = WATCHDOG_DELAYS_SECS[restarts];
+        restarts += 1;
+        WATCHDOG_RESTARTS.fetch_add(1, Ordering::SeqCst);
+        eprintln!(
+          "[dispatch] worker panicked gen={gen_id}: {panic_msg}; watchdog restart {restarts}/{} in {delay}s",
+          WATCHDOG_DELAYS_SECS.len()
+        );
         runtime_sup.set_status(gen_id, |s| {
-          s.running = false;
+          s.running = true;
           s.connected = false;
-          s.state_label = "派活桥接故障（已停止，请重新保存配置）".to_string();
-          s.last_error = Some(format!("worker panic: {e}"));
+          s.state_label = format!(
+            "派活桥接故障，{delay} 秒后自动重启（第 {restarts}/{} 次）",
+            WATCHDOG_DELAYS_SECS.len()
+          );
+          s.last_error = Some(format!("worker panic: {panic_msg}"));
         });
+        // Interruptible backoff: stop()/reconfigure bumps generation.
+        let deadline = std::time::Instant::now() + Duration::from_secs(delay);
+        while std::time::Instant::now() < deadline {
+          if runtime_sup.generation.load(Ordering::SeqCst) != gen_id || *stop_rx.borrow() {
+            return;
+          }
+          tokio::time::sleep(Duration::from_millis(250)).await;
+        }
       }
     });
   }
@@ -143,14 +294,28 @@ fn is_auth_error(msg: &str) -> bool {
   msg.contains("派活服务器 401")
 }
 
+fn http_status_of(msg: &str) -> Option<u16> {
+  let rest = msg.strip_prefix("派活服务器 ")?;
+  rest.get(..3)?.parse().ok()
+}
+
 impl Client {
   async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+    self.post_timeout(path, body, Duration::from_secs(20)).await
+  }
+
+  async fn post_timeout(
+    &self,
+    path: &str,
+    body: Value,
+    timeout: Duration,
+  ) -> Result<Value, String> {
     let resp = self
       .http
       .post(format!("{}{}", self.base, path))
       .bearer_auth(&self.token)
       .json(&body)
-      .timeout(Duration::from_secs(20))
+      .timeout(timeout)
       .send()
       .await
       .map_err(|e| format!("派活服务器请求失败: {e}"))?;
@@ -194,7 +359,11 @@ impl Client {
   }
 }
 
-async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), String> {
+async fn heartbeat(
+  runtime: &Arc<DispatchBridgeRuntime>,
+  client: &Client,
+  mgr: &Arc<SessionManager>,
+) -> Result<(), String> {
   let accounts: Vec<Value> = mgr
     .list_bridge_accounts()
     .await
@@ -222,6 +391,7 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
     .iter()
     .map(|(id, name, mode)| json!({ "id": id, "name": name, "mode": mode }))
     .collect();
+  let st = runtime.status();
   let resp = client
     .post(
       "/v1/desktop/heartbeat",
@@ -229,6 +399,19 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
         "app_version": env!("CARGO_PKG_VERSION"),
         "accounts": accounts,
         "groups": groups,
+        "status": {
+          "boot_id": boot_id(),
+          "started_at_ms": started_at_ms(),
+          "dispatch": {
+            "running": st.running,
+            "connected": st.connected,
+            "state_label": st.state_label,
+            "handled_count": st.handled_count,
+            "last_poll_at_ms": st.last_poll_at_ms,
+          },
+          "prev_exit": PREV_EXIT.get().cloned().unwrap_or(Value::Null),
+          "watchdog_restarts": WATCHDOG_RESTARTS.load(Ordering::SeqCst),
+        },
       }),
     )
     .await?;
@@ -287,52 +470,303 @@ fn append_dispatch_log(
   }
 }
 
+// ---- P0-3 result outbox -------------------------------------------------
+// A finished task's report is written to <app-data>/dispatch-outbox/ first
+// (one file per task, tmp+rename), then sent; the file is deleted only when
+// the Worker definitively settles it (applied, or stale/already_terminal).
+// The worker loop flushes leftovers single-flight, including at startup, so
+// a crash/network outage after execution no longer strands the result until
+// lease expiry. Entries never contain the token: the current config's token
+// is used at send time. Entries for a different base_url are never sent.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OutboxEntry {
+  task_id: String,
+  epoch: u64,
+  status: String,
+  result: Option<String>,
+  error: Option<String>,
+  error_kind: Option<String>,
+  residual_possible: bool,
+  base_url: String,
+  created_at_ms: u64,
+  // Kept locally for post-mortem only; never sent back to the Worker.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  prompt: Option<String>,
+}
+
+fn outbox_dir(app_data_dir: &Path) -> PathBuf {
+  app_data_dir.join("dispatch-outbox")
+}
+
+fn outbox_file(app_data_dir: &Path, entry: &OutboxEntry) -> PathBuf {
+  let safe: String = entry
+    .task_id
+    .chars()
+    .map(|c| {
+      if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+        c
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  let safe = if safe.is_empty() { "task".to_string() } else { safe };
+  outbox_dir(app_data_dir).join(format!("{safe}-{}.json", entry.epoch))
+}
+
+enum SendOutcome {
+  /// Worker definitively settled the report: delete the outbox file.
+  Settled,
+  /// Not settled (transient or unrecognized rejection): keep for flush.
+  Retry(String),
+}
+
+async fn send_result_once(client: &Client, entry: &OutboxEntry) -> SendOutcome {
+  let body = json!({
+    "status": entry.status, "result": entry.result, "error": entry.error,
+    "epoch": entry.epoch, "error_kind": entry.error_kind,
+    "residual_possible": entry.residual_possible,
+  });
+  let resp = client
+    .post_timeout(
+      &format!("/v1/desktop/tasks/{}/result", entry.task_id),
+      body,
+      RESULT_TIMEOUT,
+    )
+    .await;
+  match resp {
+    Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+      match v.get("applied").and_then(|x| x.as_bool()) {
+        // Old Worker without applied/reason: ok==true is the settle signal.
+        None | Some(true) => SendOutcome::Settled,
+        Some(false) => {
+          let reason = v
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+          if matches!(reason.as_str(), "stale" | "already_terminal" | "not_found") {
+            // Loud: our result was discarded (superseded epoch or the task
+            // already reached a terminal state). Settled, do not resend.
+            eprintln!(
+              "[dispatch] RESULT DISCARDED task={} status={} epoch={} reason={reason} (applied=false, settled)",
+              entry.task_id, entry.status, entry.epoch
+            );
+            SendOutcome::Settled
+          } else {
+            SendOutcome::Retry(format!("applied=false reason={reason}"))
+          }
+        }
+      }
+    }
+    // A 200 without ok==true is a fake success (wrong server / edge page):
+    // keep the entry instead of silently stranding the finished task.
+    Ok(v) => SendOutcome::Retry(format!(
+      "派活服务器回报响应 ok!=true（假成功，地址可能填错）ok={:?}",
+      v.get("ok")
+    )),
+    Err(e) => match http_status_of(&e) {
+      // Task gone on the Worker: nothing left to settle.
+      Some(404) | Some(410) => {
+        eprintln!(
+          "[dispatch] RESULT DISCARDED task={} status={} epoch={} http={} (settled)",
+          entry.task_id,
+          entry.status,
+          entry.epoch,
+          http_status_of(&e).unwrap_or(0)
+        );
+        SendOutcome::Settled
+      }
+      _ => SendOutcome::Retry(e),
+    },
+  }
+}
+
+/// One flush pass over the outbox. Panic-free by construction (the
+/// single-flight flag is cleared by the caller after this returns).
+async fn flush_outbox(client: &Client, app_data_dir: &Path) {
+  let dir = outbox_dir(app_data_dir);
+  let Ok(read) = std::fs::read_dir(&dir) else {
+    return;
+  };
+  let mut files: Vec<PathBuf> = read
+    .flatten()
+    .map(|e| e.path())
+    .filter(|f| f.extension().is_some_and(|x| x == "json"))
+    .collect();
+  files.sort();
+  for file in files {
+    let entry: OutboxEntry = match std::fs::read_to_string(&file)
+      .ok()
+      .and_then(|raw| serde_json::from_str(&raw).ok())
+    {
+      Some(e) => e,
+      None => {
+        // Corrupt entry: quarantine as .bad, never crash the bridge.
+        let bad = PathBuf::from(format!("{}.bad", file.display()));
+        let bad = if bad.exists() {
+          PathBuf::from(format!("{}.{}.bad", file.display(), now_ms()))
+        } else {
+          bad
+        };
+        eprintln!(
+          "[dispatch] outbox corrupt file quarantined: {} -> {}",
+          file.display(),
+          bad.display()
+        );
+        let _ = std::fs::rename(&file, &bad);
+        continue;
+      }
+    };
+    if now_ms().saturating_sub(entry.created_at_ms) > OUTBOX_MAX_AGE_MS {
+      eprintln!(
+        "[dispatch] outbox entry expired (>7d), abandoning task={} epoch={}",
+        entry.task_id, entry.epoch
+      );
+      let _ = std::fs::remove_file(&file);
+      continue;
+    }
+    if entry.base_url != client.base {
+      // Config now points elsewhere: never send another server's report
+      // (it stays until config returns or it ages out).
+      continue;
+    }
+    match send_result_once(client, &entry).await {
+      SendOutcome::Settled => {
+        let _ = std::fs::remove_file(&file);
+      }
+      SendOutcome::Retry(e) => {
+        eprintln!(
+          "[dispatch] outbox flush deferred task={} status={} epoch={}: {e}",
+          entry.task_id, entry.status, entry.epoch
+        );
+      }
+    }
+  }
+}
+
+fn spawn_outbox_flush(
+  runtime: &Arc<DispatchBridgeRuntime>,
+  client: &Arc<Client>,
+  app_data_dir: Option<PathBuf>,
+) {
+  let Some(dir) = app_data_dir else { return };
+  if runtime.outbox_flushing.swap(true, Ordering::SeqCst) {
+    return; // single-flight: a flush is already running
+  }
+  let flag = Arc::clone(&runtime.outbox_flushing);
+  let client = Arc::clone(client);
+  tauri::async_runtime::spawn(async move {
+    flush_outbox(&client, &dir).await;
+    flag.store(false, Ordering::SeqCst);
+  });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn report_result(
   client: &Client,
-  log_dir: Option<&std::path::Path>,
+  app_data_dir: Option<&Path>,
   task_id: &str,
   epoch: u64,
   status: &str,
   result: Option<String>,
   error: Option<String>,
+  residual_possible: bool,
+  prompt: Option<&str>,
 ) {
-  // Idempotent on the Worker side; retry a few times so a transient network
-  // blip does not strand a finished task until lease expiry. Epoch fences
-  // late results after redrive/reclaim.
-  let error_kind = error.as_deref().map(classify_error);
+  // Idempotent on the Worker side; epoch fences late results after
+  // redrive/reclaim. Persist to the outbox BEFORE sending so a crash
+  // between execution and a settled report is recoverable at next boot.
+  let entry = OutboxEntry {
+    task_id: task_id.to_string(),
+    epoch,
+    status: status.to_string(),
+    error_kind: error.as_deref().map(|e| classify_error(e).to_string()),
+    result,
+    error,
+    residual_possible,
+    base_url: client.base.clone(),
+    created_at_ms: now_ms(),
+    prompt: prompt.map(str::to_string),
+  };
+  let file = app_data_dir.map(|dir| outbox_file(dir, &entry));
+  if let Some(file) = &file {
+    let value = serde_json::to_value(&entry).unwrap_or(Value::Null);
+    if let Err(e) = write_json_atomic(file, &value) {
+      eprintln!("[dispatch] outbox write failed task={task_id}: {e} (sending direct)");
+    }
+  }
   for attempt in 0..3 {
-    let body = json!({
-      "status": status, "result": result, "error": error,
-      "epoch": epoch, "error_kind": error_kind,
-    });
-    // A 200 without ok==true is a fake success (wrong server / edge page):
-    // treat it as a failure so it retries and leaves a trace instead of
-    // silently stranding the finished task until lease expiry.
-    let outcome = match client
-      .post(&format!("/v1/desktop/tasks/{task_id}/result"), body)
-      .await
-    {
-      Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => Ok(()),
-      Ok(v) => Err(format!(
-        "派活服务器回报响应 ok!=true（假成功，地址可能填错）ok={:?}",
-        v.get("ok")
-      )),
-      Err(e) => Err(e),
-    };
-    match outcome {
-      Ok(()) => return,
-      Err(_) if attempt < 2 => tokio::time::sleep(Duration::from_secs(2 << attempt)).await,
-      Err(e) => {
-        // Keep a local trace: a lost result otherwise only surfaces as a
-        // lease-expiry rerun with nothing to inspect. Never log token/prompt.
+    match send_result_once(client, &entry).await {
+      SendOutcome::Settled => {
+        if let Some(file) = &file {
+          let _ = std::fs::remove_file(file);
+        }
+        return;
+      }
+      SendOutcome::Retry(_) if attempt < 2 => {
+        tokio::time::sleep(Duration::from_secs(2 << attempt)).await
+      }
+      SendOutcome::Retry(e) => {
+        // Entry stays in the outbox for the flush loop; keep a local trace
+        // too. Never log token/prompt.
         eprintln!(
-          "[dispatch] result report failed task={task_id} status={status} epoch={epoch}: {e}"
+          "[dispatch] result report deferred to outbox task={task_id} status={status} epoch={epoch}: {e}"
         );
-        append_dispatch_log(log_dir, task_id, status, epoch, &e);
+        append_dispatch_log(app_data_dir, task_id, status, epoch, &e);
         return;
       }
     }
   }
+}
+
+// ---- P0-1 two-phase claim (ack) ------------------------------------------
+
+enum AckOutcome {
+  Acked,
+  /// Old Worker without the ack endpoint (404): legacy single-phase claim.
+  Legacy,
+  /// Ack definitively failed: drop the task WITHOUT reporting cancelled;
+  /// the Worker reclaims and requeues it after its ack window (~30s).
+  Drop(String),
+}
+
+async fn ack_task(client: &Client, task_id: &str, epoch: u64) -> AckOutcome {
+  // 3 attempts, total budget <= 18s (5s timeout each + 1s/2s sleeps).
+  for attempt in 0..3 {
+    let body = json!({ "epoch": epoch, "instance_id": boot_id() });
+    let resp = client
+      .post_timeout(
+        &format!("/v1/desktop/tasks/{task_id}/ack"),
+        body,
+        Duration::from_secs(5),
+      )
+      .await;
+    match resp {
+      Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+        return AckOutcome::Acked;
+      }
+      Ok(v) => {
+        if attempt == 2 {
+          return AckOutcome::Drop(format!(
+            "ack 响应 ok!=true ok={:?}",
+            v.get("ok")
+          ));
+        }
+      }
+      Err(e) => match http_status_of(&e) {
+        Some(404) => return AckOutcome::Legacy,
+        // Explicit rejection (stale epoch / already claimed / bad token):
+        // retrying cannot succeed, drop now.
+        Some(401) | Some(403) | Some(409) | Some(410) => return AckOutcome::Drop(e),
+        _ if attempt == 2 => return AckOutcome::Drop(e),
+        _ => {}
+      },
+    }
+    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+  }
+  AckOutcome::Drop("ack retries exhausted".to_string())
 }
 
 async fn execute_task(
@@ -361,20 +795,40 @@ async fn execute_task(
     .to_string();
 
   let log_dir = app.path().app_data_dir().ok();
+  let epoch_opt = task.get("epoch").and_then(|v| v.as_u64());
+  let epoch = epoch_opt.unwrap_or(0);
   if runtime.generation.load(Ordering::SeqCst) != gen_id {
-    // Stale generation (disabled/reconfigured after claim): do not execute.
-    // Report cancelled best-effort so the queue does not wait out the lease.
-    let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-    report_result(
-      &client,
-      log_dir.as_deref(),
-      &task_id,
-      epoch,
-      "cancelled",
-      None,
-      Some("cancelled: 配置已变更，未执行".to_string()),
-    )
-    .await;
+    // Stale generation (disabled/reconfigured after claim), not yet acked:
+    // drop silently (never report cancelled pre-ack) so the Worker
+    // reclaims and requeues the task for the new generation.
+    eprintln!("[dispatch] task={task_id} dropped pre-ack: stale generation");
+    return;
+  }
+  // P0-1: two-phase claim. Only an explicit ack success (or a legacy 404
+  // from an old Worker) may proceed to execution.
+  match epoch_opt {
+    Some(epoch) => match ack_task(&client, &task_id, epoch).await {
+      AckOutcome::Acked => {}
+      AckOutcome::Legacy => {
+        eprintln!("[dispatch] task={task_id} ack endpoint 404: legacy single-phase claim");
+      }
+      AckOutcome::Drop(e) => {
+        eprintln!(
+          "[dispatch] task={task_id} epoch={epoch} dropped: ack failed ({e}); Worker will reclaim/requeue"
+        );
+        return;
+      }
+    },
+    None => {
+      // Poll task carried no epoch (old Worker): cannot ack or fence.
+      // Execute legacy-style; Worker side must add epoch to the poll task.
+      eprintln!("[dispatch] task={task_id} has no epoch in poll response: legacy execution");
+    }
+  }
+  if runtime.generation.load(Ordering::SeqCst) != gen_id {
+    // Stopped/reconfigured during ack: acked but not executed. Drop without
+    // a cancelled report; the Worker reclaims after its ack/lease window.
+    eprintln!("[dispatch] task={task_id} dropped post-ack: stale generation");
     return;
   }
   let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -392,20 +846,12 @@ async fn execute_task(
       }
     }
     drop(cancel_rx);
-    let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-    report_result(
-      &client,
-      log_dir.as_deref(),
-      &task_id,
-      epoch,
-      "cancelled",
-      None,
-      Some("cancelled: 配置已变更，未执行".to_string()),
-    )
-    .await;
+    eprintln!("[dispatch] task={task_id} dropped pre-execute: stale generation");
     return;
   }
+  let exec_started = std::time::Instant::now();
 
+  let prompt_for_report = prompt.clone();
   let mgr_exec = Arc::clone(&mgr);
   let app_exec = app.clone();
   let task_exec = task.clone();
@@ -481,7 +927,23 @@ async fn execute_task(
   if let Ok(mut map) = runtime.cancels.lock() {
     map.remove(&task_id);
   }
-  let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+  // P0-2: work may still be running on the account(s) after we report:
+  // group runs at/after 770s or partial results, single-account
+  // cancel/timeout. The Worker must not assume the account is idle.
+  let elapsed_secs = exec_started.elapsed().as_secs();
+  let partial = outcome
+    .1
+    .as_deref()
+    .is_some_and(|t| t.starts_with("[超时返回"));
+  let residual_possible = if kind == "group" {
+    elapsed_secs >= 770 || partial
+  } else {
+    outcome.0 == "cancelled"
+      || outcome
+        .2
+        .as_deref()
+        .is_some_and(|e| e.starts_with("timeout:"))
+  };
   report_result(
     &client,
     log_dir.as_deref(),
@@ -490,6 +952,8 @@ async fn execute_task(
     outcome.0,
     outcome.1,
     outcome.2,
+    residual_possible,
+    Some(&prompt_for_report),
   )
   .await;
   runtime.set_status(gen_id, |s| {
@@ -525,14 +989,24 @@ async fn run_dispatch_worker(
   let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
   let mut last_heartbeat: Option<std::time::Instant> = None;
   let mut backoff = poll_interval;
+  let app_data_dir = app.path().app_data_dir().ok();
+  // P0-3: settle reports left over from a previous run before claiming new
+  // work, then keep flushing periodically (single-flight).
+  spawn_outbox_flush(&runtime, &client, app_data_dir.clone());
+  let mut last_outbox_flush = std::time::Instant::now();
 
   loop {
     if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
       return;
     }
 
+    if last_outbox_flush.elapsed() >= Duration::from_secs(30) {
+      last_outbox_flush = std::time::Instant::now();
+      spawn_outbox_flush(&runtime, &client, app_data_dir.clone());
+    }
+
     if last_heartbeat.is_none_or(|t| t.elapsed() >= HEARTBEAT_INTERVAL) {
-      match heartbeat(&client, &mgr).await {
+      match heartbeat(&runtime, &client, &mgr).await {
         Ok(()) => {
           last_heartbeat = Some(std::time::Instant::now());
           runtime.set_status(gen_id, |s| {
@@ -585,7 +1059,12 @@ async fn run_dispatch_worker(
     match client
       .post(
         "/v1/desktop/poll",
-        json!({ "running_ids": running_ids, "claim": can_claim }),
+        json!({
+          "running_ids": running_ids,
+          "claim": can_claim,
+          "ack_required": true,
+          "instance_id": boot_id(),
+        }),
       )
       .await
     {

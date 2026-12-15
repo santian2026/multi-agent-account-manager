@@ -22869,6 +22869,10 @@ function renderImChannelsSettingsCard(
         <span class="setting-label">${tHtml("启用直调派活")}</span>
         <input id="modal-dispatch-enabled-checkbox" class="setting-checkbox" type="checkbox" ${dispatchCfg.enabled ? "checked" : ""} ${dispatchSaving ? "disabled" : ""} />
       </label>
+      <label class="setting-row" for="modal-autostart-checkbox">
+        <span class="setting-label">${tHtml("开机自动启动（隐藏到托盘，派活随开机待命）")}</span>
+        <input id="modal-autostart-checkbox" class="setting-checkbox" type="checkbox" ${state.settings.autostartEnabled ? "checked" : ""} ${dispatchSaving ? "disabled" : ""} />
+      </label>
       <div class="bridge-grid">
         <div>
           <label class="bridge-sub-label" for="modal-dispatch-url-input">${tHtml("派活服务器地址（https）")}</label>
@@ -23077,6 +23081,28 @@ function bindImChannelEvents(): void {
         if (modal === cur) {
           cur.dispatchSaving = false;
           render();
+        }
+      });
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-autostart-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings" || !snapshot) return;
+    const cur = modal;
+    const enabled = (ev.currentTarget as HTMLInputElement).checked;
+    void invoke<boolean>("set_autostart_enabled", { enabled })
+      .then((actual) => {
+        if (snapshot) snapshot.settings.autostartEnabled = actual;
+        if (modal === cur) {
+          cur.dispatchMessage = actual
+            ? t("已开启开机自动启动（隐藏到托盘）")
+            : t("已关闭开机自动启动");
+          render();
+        }
+      })
+      .catch((err) => {
+        if (modal === cur) {
+          cur.error = String(err);
+          render(); // revert checkbox to stored intent
         }
       });
   });
