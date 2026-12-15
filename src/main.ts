@@ -51,6 +51,9 @@ import type {
   DesktopPermissionStatus,
   DirectChatTopic,
   DirectUploadAttachment,
+  DispatchBridgeConfig,
+  DispatchBridgeStatus,
+  DispatchSaveResponse,
   DownloadNoticeEvent,
   ExternalAgentKind,
   ExternalAgentRecord,
@@ -387,6 +390,10 @@ type ModalMode =
       bridgeSaving?: boolean;
       bridgeMessage?: string | null;
       imStatuses?: ImChannelRuntimeStatus[];
+      dispatchStatus?: DispatchBridgeStatus | null;
+      dispatchDraft?: DispatchBridgeConfig | null;
+      dispatchSaving?: boolean;
+      dispatchMessage?: string | null;
       imEditing?: ImChannelConfig | null;
       imSaving?: boolean;
       imMessage?: string | null;
@@ -16026,6 +16033,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       bridgeSaving: false,
       bridgeMessage: null,
       imStatuses: [],
+      dispatchStatus: null,
+      dispatchDraft: null,
+      dispatchSaving: false,
+      dispatchMessage: null,
       imEditing: null,
       imSaving: false,
       imMessage: null,
@@ -16047,6 +16058,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .then((list) => {
           if (modal === openingModal && modal.kind === "settings") {
             modal.imStatuses = list;
+            render();
+          }
+        })
+        .catch(() => {});
+      invoke<DispatchBridgeStatus>("get_dispatch_status")
+        .then((st) => {
+          if (modal === openingModal && modal.kind === "settings") {
+            modal.dispatchStatus = st;
             render();
           }
         })
@@ -22590,6 +22609,17 @@ function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings"
         }
       })
       .catch(() => {});
+    void invoke<DispatchBridgeStatus>("get_dispatch_status")
+      .then((st) => {
+        if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
+        const strip = (v: DispatchBridgeStatus | null | undefined) =>
+          JSON.stringify(v ? { ...v, lastPollAtMs: null } : null);
+        if (strip(st) !== strip(targetModal.dispatchStatus)) {
+          targetModal.dispatchStatus = st;
+          render();
+        }
+      })
+      .catch(() => {});
   }, 2000);
 }
 
@@ -22860,6 +22890,54 @@ function renderImChannelsSettingsCard(
       })()
     : "";
 
+  const dispatchCfg: DispatchBridgeConfig = m.dispatchDraft ??
+    state.settings.dispatchBridge ?? {
+      enabled: false,
+      serverUrl: "",
+      token: "",
+      pollIntervalSecs: 5,
+    };
+  const dispatchSt = m.dispatchStatus;
+  const dispatchSaving = saving || Boolean(m.dispatchSaving);
+  const dispatchHtml = `
+    <div class="im-channel-editor">
+      <div class="setting-field-head">
+        <strong>${tHtml("三天直调派活")}</strong>
+        <span class="shortcut-status-pill ${dispatchSt?.connected ? "ok" : dispatchSt?.lastError ? "err" : ""}" title="${escapeHtml(dispatchSt?.lastError ?? "")}">${escapeHtml(dispatchSt?.stateLabel || (dispatchCfg.enabled ? t("正在运行") : t("未启用")))}</span>
+      </div>
+      <div class="modal-hint">${tHtml("桌面端主动轮询自建派活服务器领取任务，本地执行后回传结果。不开入站端口，不启用电脑操控。")}</div>
+      <label class="setting-row" for="modal-dispatch-enabled-checkbox">
+        <span class="setting-label">${tHtml("启用直调派活")}</span>
+        <input id="modal-dispatch-enabled-checkbox" class="setting-checkbox" type="checkbox" ${dispatchCfg.enabled ? "checked" : ""} ${dispatchSaving ? "disabled" : ""} />
+      </label>
+      <div class="bridge-grid">
+        <div>
+          <label class="bridge-sub-label" for="modal-dispatch-url-input">${tHtml("派活服务器地址（https）")}</label>
+          <input id="modal-dispatch-url-input" class="modal-input" type="text" placeholder="https://…" value="${escapeHtml(dispatchCfg.serverUrl)}" ${dispatchSaving ? "disabled" : ""} />
+        </div>
+        <div>
+          <label class="bridge-sub-label" for="modal-dispatch-token-input">${tHtml("桌面侧 token（至少 24 位）")}</label>
+          <input id="modal-dispatch-token-input" class="modal-input" type="password" autocomplete="off" value="${escapeHtml(dispatchCfg.token)}" ${dispatchSaving ? "disabled" : ""} />
+        </div>
+      </div>
+      <div class="bridge-grid">
+        <div>
+          <label class="bridge-sub-label" for="modal-dispatch-poll-input">${tHtml("轮询间隔（秒，3–60）")}</label>
+          <input id="modal-dispatch-poll-input" class="modal-input" type="number" min="3" max="60" step="1" value="${dispatchCfg.pollIntervalSecs}" ${dispatchSaving ? "disabled" : ""} />
+        </div>
+        <div>
+          <label class="bridge-sub-label">${tHtml("已处理任务")}</label>
+          <div class="modal-hint">${dispatchSt?.handledCount ?? 0}</div>
+        </div>
+      </div>
+      ${dispatchSt?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(dispatchSt.lastError)}</div>` : ""}
+      ${m.dispatchMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.dispatchMessage)}</div>` : ""}
+      <div class="bridge-actions-row">
+        <button id="modal-dispatch-save-btn" class="btn mini-test-btn primary" type="button" ${dispatchSaving ? "disabled" : ""}>${m.dispatchSaving ? t("保存中...") : t("保存直调派活")}</button>
+      </div>
+    </div>
+  `;
+
   return `
     <div class="setting-field bridge-settings-card">
       <div class="setting-field-head">
@@ -22872,6 +22950,7 @@ function renderImChannelsSettingsCard(
       ${listHtml}
       ${editorHtml}
       ${m.imMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.imMessage)}</div>` : ""}
+      ${dispatchHtml}
     </div>
   `;
 }
@@ -22940,6 +23019,73 @@ function bindImChannelEvents(): void {
   });
   document.querySelector("#modal-im-add-qq-btn")?.addEventListener("click", () => {
     openEditorForKind("qq_bot");
+  });
+
+  const readDispatchDraft = (): DispatchBridgeConfig | null => {
+    if (modal.kind !== "settings" || !snapshot) return null;
+    const base: DispatchBridgeConfig = modal.dispatchDraft ??
+      snapshot.settings.dispatchBridge ?? {
+        enabled: false,
+        serverUrl: "",
+        token: "",
+        pollIntervalSecs: 5,
+      };
+    const enabledEl = document.querySelector<HTMLInputElement>("#modal-dispatch-enabled-checkbox");
+    const urlEl = document.querySelector<HTMLInputElement>("#modal-dispatch-url-input");
+    const tokenEl = document.querySelector<HTMLInputElement>("#modal-dispatch-token-input");
+    const pollEl = document.querySelector<HTMLInputElement>("#modal-dispatch-poll-input");
+    const poll = Number.parseInt(pollEl?.value ?? "", 10);
+    return {
+      enabled: enabledEl ? enabledEl.checked : base.enabled,
+      serverUrl: urlEl ? urlEl.value : base.serverUrl,
+      token: tokenEl ? tokenEl.value : base.token,
+      pollIntervalSecs: Number.isFinite(poll) ? poll : base.pollIntervalSecs,
+    };
+  };
+  const stashDispatchDraft = () => {
+    if (modal.kind !== "settings") return;
+    const draft = readDispatchDraft();
+    if (draft) modal.dispatchDraft = draft;
+  };
+  for (const sel of [
+    "#modal-dispatch-enabled-checkbox",
+    "#modal-dispatch-url-input",
+    "#modal-dispatch-token-input",
+    "#modal-dispatch-poll-input",
+  ]) {
+    document.querySelector(sel)?.addEventListener("input", stashDispatchDraft);
+    document.querySelector(sel)?.addEventListener("change", stashDispatchDraft);
+  }
+  document.querySelector("#modal-dispatch-save-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
+    const cur = modal;
+    const cfg = readDispatchDraft();
+    if (!cfg) return;
+    cur.dispatchDraft = cfg;
+    cur.dispatchSaving = true;
+    cur.dispatchMessage = null;
+    cur.error = undefined;
+    render();
+    void invoke<DispatchSaveResponse>("save_dispatch_config", { config: cfg })
+      .then((res) => {
+        snapshot = res.snapshot;
+        if (modal === cur) {
+          cur.dispatchStatus = res.status;
+          cur.dispatchDraft = res.snapshot.settings.dispatchBridge ?? cfg;
+          cur.dispatchMessage = t("已保存直调派活配置");
+        }
+      })
+      .catch((err) => {
+        if (modal === cur) {
+          cur.error = String(err);
+        }
+      })
+      .finally(() => {
+        if (modal === cur) {
+          cur.dispatchSaving = false;
+          render();
+        }
+      });
   });
 
   document.querySelectorAll<HTMLElement>("[data-im-edit-id]").forEach((btn) => {

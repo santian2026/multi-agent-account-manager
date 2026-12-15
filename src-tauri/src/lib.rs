@@ -5,6 +5,8 @@ mod extensions;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
+mod dispatch_bridge;
+#[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
@@ -1823,6 +1825,54 @@ async fn delete_im_channel(
   }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DispatchSaveResponse {
+  snapshot: ManagerSnapshot,
+  status: storage::DispatchBridgeStatus,
+}
+
+#[tauri::command]
+async fn get_dispatch_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<storage::DispatchBridgeStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看直调派活状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.get_dispatch_status().await)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Err("直调派活仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn save_dispatch_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: storage::DispatchBridgeConfig,
+) -> Result<DispatchSaveResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存直调派活配置".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    let (snapshot, status) = mgr.save_dispatch_config(&app, config).await?;
+    Ok(DispatchSaveResponse { snapshot, status })
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, config);
+    Err("直调派活仅支持桌面端".to_string())
+  }
+}
+
 #[tauri::command]
 async fn start_wechat_ilink_qr_login(
   webview: tauri::Webview,
@@ -3262,6 +3312,8 @@ pub fn run() {
       get_im_channel_statuses,
       save_im_channel,
       delete_im_channel,
+      get_dispatch_status,
+      save_dispatch_config,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
     ])

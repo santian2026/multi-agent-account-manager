@@ -936,6 +936,8 @@ pub struct SessionManager {
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
   #[cfg(desktop)]
   im_channels: Arc<crate::im_channel::ImChannelRuntime>,
+  #[cfg(desktop)]
+  dispatch_bridge: Arc<crate::dispatch_bridge::DispatchBridgeRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   inner: Mutex<InnerState>,
 }
@@ -988,6 +990,8 @@ impl SessionManager {
       crate::mcp_bridge::LocalMcpServerRuntime::new(loaded.store.settings.local_mcp.clone());
     #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
+    #[cfg(desktop)]
+    let dispatch_bridge = crate::dispatch_bridge::DispatchBridgeRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
     Self {
@@ -1038,6 +1042,8 @@ impl SessionManager {
       local_mcp,
       #[cfg(desktop)]
       im_channels,
+      #[cfg(desktop)]
+      dispatch_bridge,
       self_hosted_rt,
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
@@ -2312,6 +2318,17 @@ impl SessionManager {
           self
             .im_channels
             .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
+        }
+      }
+      {
+        let dispatch_cfg = {
+          let locked = self.inner.lock().await;
+          locked.store.settings.dispatch_bridge.clone()
+        };
+        if dispatch_cfg.enabled {
+          self
+            .dispatch_bridge
+            .sync_with_config(Arc::clone(self), app.clone(), dispatch_cfg);
         }
       }
       self.start_webview_reply_notify_watcher(app.clone());

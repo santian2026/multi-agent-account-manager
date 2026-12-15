@@ -359,6 +359,49 @@ pub struct ImChannelRuntimeStatus {
   pub handled_count: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchBridgeConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub server_url: String,
+  // 桌面侧 token：只存本机设置文件（与 im 通道 token 同级存放）。
+  // 同步/导出包（SyncBundlePayload）不包含 AppSettings，本字段不会进同步包。
+  #[serde(default)]
+  pub token: String,
+  #[serde(default = "default_dispatch_poll_secs")]
+  pub poll_interval_secs: u16,
+}
+
+pub fn default_dispatch_poll_secs() -> u16 {
+  5
+}
+
+impl Default for DispatchBridgeConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      server_url: String::new(),
+      token: String::new(),
+      poll_interval_secs: default_dispatch_poll_secs(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchBridgeStatus {
+  pub running: bool,
+  pub connected: bool,
+  pub state_label: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_poll_at_ms: Option<u64>,
+  pub handled_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImWechatQrStartResult {
@@ -585,6 +628,8 @@ pub struct AppSettings {
   #[serde(default)]
   pub im_channels: Vec<ImChannelConfig>,
   #[serde(default)]
+  pub dispatch_bridge: DispatchBridgeConfig,
+  #[serde(default)]
   pub mcp_servers: Vec<McpServerConfig>,
   #[serde(default)]
   pub local_mcp: LocalMcpServerConfig,
@@ -618,6 +663,7 @@ impl Default for AppSettings {
       browser_bridge: BrowserBridgeConfig::default(),
       computer_use: ComputerUseSettings::default(),
       im_channels: Vec::new(),
+      dispatch_bridge: DispatchBridgeConfig::default(),
       mcp_servers: Vec::new(),
       local_mcp: LocalMcpServerConfig::default(),
       provider_order: Vec::new(),

@@ -926,6 +926,41 @@ impl SessionManager {
     Ok((snap, statuses))
   }
 
+
+  #[cfg(desktop)]
+  pub async fn get_dispatch_status(&self) -> crate::storage::DispatchBridgeStatus {
+    self.dispatch_bridge.status()
+  }
+
+  #[cfg(desktop)]
+  pub async fn save_dispatch_config(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut cfg: crate::storage::DispatchBridgeConfig,
+  ) -> Result<(ManagerSnapshot, crate::storage::DispatchBridgeStatus), String> {
+    cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
+    cfg.token = cfg.token.trim().to_string();
+    cfg.poll_interval_secs = cfg.poll_interval_secs.clamp(3, 60);
+    if cfg.enabled {
+      cfg.server_url = crate::dispatch_bridge::validate_dispatch_url(&cfg.server_url)?;
+      if cfg.token.len() < 24 {
+        return Err("启用直调派活前请填写桌面侧 token（至少 24 位）".to_string());
+      }
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.dispatch_bridge = cfg.clone();
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    self
+      .dispatch_bridge
+      .sync_with_config(Arc::clone(self), app.clone(), cfg);
+    Ok((snap, self.dispatch_bridge.status()))
+  }
+
   #[cfg(desktop)]
   pub(crate) async fn list_bridge_notes(&self) -> Vec<(String, String, Vec<String>, bool, u64)> {
     let locked = self.inner.lock().await;
