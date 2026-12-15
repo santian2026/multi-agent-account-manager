@@ -9,7 +9,7 @@ use crate::session_manager::SessionManager;
 use crate::storage::{DispatchBridgeConfig, DispatchBridgeStatus, ImChannelReplyMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -35,6 +35,17 @@ static STARTED_AT_MS: OnceLock<u64> = OnceLock::new();
 static PREV_EXIT: OnceLock<Value> = OnceLock::new();
 static PENDING_EXIT_REASON: StdMutex<Option<String>> = StdMutex::new(None);
 static WATCHDOG_RESTARTS: AtomicU64 = AtomicU64::new(0);
+/// Unique key_epoch for legacy claims that carry no epoch, so a same-id
+/// reclaim can never collide with (and clobber) the previous execution's
+/// cancel sender. High bit keeps it disjoint from real Worker epochs.
+static CANCEL_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Cancel registry key: (task_id, epoch, generation). Keying by task_id
+/// alone let a same-id reclaim overwrite the old execution's sender
+/// (dropping it = spurious cancel) and let the old execution's cleanup
+/// delete the new execution's sender (cancel handle lost). Every cleanup
+/// path removes only its own key.
+type CancelKey = (String, u64, u64);
 
 /// One uuid per process: poll `instance_id` and heartbeat `boot_id` share it.
 fn boot_id() -> &'static str {
@@ -142,8 +153,10 @@ pub struct DispatchBridgeRuntime {
   status: StdMutex<DispatchBridgeStatus>,
   stop_tx: StdMutex<Option<watch::Sender<bool>>>,
   generation: AtomicU64,
-  // task_id -> cancel sender for in-flight tasks (filled by worker, fired on cancel_ids)
-  cancels: Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>>,
+  // (task_id, epoch, gen) -> cancel sender for claimed tasks. Registered
+  // BEFORE ack so running_ids already contains ack-phase tasks and a
+  // cancel_ids arriving during ack is delivered instead of dropped.
+  cancels: Arc<StdMutex<HashMap<CancelKey, oneshot::Sender<()>>>>,
   // P0-3: single-flight guard for outbox flush passes.
   outbox_flushing: Arc<AtomicBool>,
   // Acked (or possibly-acked, response lost) tasks dropped without
@@ -166,6 +179,12 @@ impl DispatchBridgeRuntime {
 
   pub fn status(&self) -> DispatchBridgeStatus {
     self.status.lock().map(|s| s.clone()).unwrap_or_default()
+  }
+
+  /// Remove only this execution's own cancel sender (never a same-id
+  /// reclaim's). Returns it so callers that must fire it can.
+  fn take_cancel(&self, key: &CancelKey) -> Option<oneshot::Sender<()>> {
+    self.cancels.lock().ok()?.remove(key)
   }
 
   fn set_status(&self, gen_id: u64, f: impl FnOnce(&mut DispatchBridgeStatus)) {
@@ -577,14 +596,26 @@ async fn send_result_once(client: &Client, entry: &OutboxEntry) -> SendOutcome {
       v.get("ok")
     )),
     Err(e) => match http_status_of(&e) {
-      // Task gone on the Worker: nothing left to settle.
-      Some(404) | Some(410) => {
+      // Task definitively gone on the Worker (result route answers
+      // [not_found]; ack route [task_not_found]): nothing left to settle.
+      // A 404 [route_not_found] (old Worker / wrong address) or a codeless
+      // 404 (non-Worker server, HTML error page) must NOT settle: keep the
+      // outbox entry so the finished result survives until the address /
+      // Worker is fixed (bounded by the 7d outbox expiry).
+      Some(404) if e.contains("[not_found]") || e.contains("[task_not_found]") => {
         eprintln!(
           "[dispatch] RESULT DISCARDED task={} status={} epoch={} http={} (settled)",
           entry.task_id,
           entry.status,
           entry.epoch,
           http_status_of(&e).unwrap_or(0)
+        );
+        SendOutcome::Settled
+      }
+      Some(410) => {
+        eprintln!(
+          "[dispatch] RESULT DISCARDED task={} status={} epoch={} http=410 (settled)",
+          entry.task_id, entry.status, entry.epoch
         );
         SendOutcome::Settled
       }
@@ -820,39 +851,101 @@ async fn execute_task(
   let log_dir = app.path().app_data_dir().ok();
   let epoch_opt = task.get("epoch").and_then(|v| v.as_u64());
   let epoch = epoch_opt.unwrap_or(0);
+  // Register the cancel sender BEFORE ack, keyed by (task_id, epoch, gen):
+  // poll running_ids then already contains ack-phase tasks, so a
+  // cancel_ids for a task still acking is delivered and honoured below
+  // instead of being dropped (the task would otherwise execute despite
+  // the cancel). Legacy claims without an epoch get a unique key_epoch
+  // so a same-id reclaim never clobbers this execution's sender.
+  let key_epoch = epoch_opt
+    .unwrap_or_else(|| CANCEL_KEY_SEQ.fetch_add(1, Ordering::SeqCst) | (1u64 << 63));
+  let cancel_key: CancelKey = (task_id.clone(), key_epoch, gen_id);
+  let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+  if let Ok(mut map) = runtime.cancels.lock() {
+    map.insert(cancel_key.clone(), cancel_tx);
+  }
   if runtime.generation.load(Ordering::SeqCst) != gen_id {
     // Stale generation (disabled/reconfigured after claim), not yet acked:
     // drop silently (never report cancelled pre-ack) so the Worker
     // reclaims and requeues the task for the new generation.
+    let _ = runtime.take_cancel(&cancel_key);
     eprintln!("[dispatch] task={task_id} dropped pre-ack: stale generation");
     return;
   }
   // P0-1: two-phase claim. Only an explicit ack success (or a legacy 404
-  // from an old Worker) may proceed to execution.
+  // from an old Worker) may proceed to execution. The ack wait races the
+  // cancel receiver: a cancel landing mid-ack aborts before execution.
   match epoch_opt {
-    Some(epoch) => match ack_task(&client, &task_id, epoch).await {
-      AckOutcome::Acked => {}
-      AckOutcome::Legacy => {
-        eprintln!("[dispatch] task={task_id} ack endpoint 404: legacy single-phase claim");
+    Some(epoch) => {
+      enum AckWait {
+        Outcome(AckOutcome),
+        Cancelled,
       }
-      AckOutcome::Drop(e) => {
-        eprintln!(
-          "[dispatch] task={task_id} epoch={epoch} dropped: ack rejected ({e}); not executing"
-        );
-        return;
-      }
-      AckOutcome::DropAmbiguous(e) => {
-        // Ack may have landed: release explicitly on the next poll so the
-        // task requeues now instead of locking its lease.
-        if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
-          pending.push((task_id.clone(), epoch));
+      let ack_wait = tokio::select! {
+        outcome = ack_task(&client, &task_id, epoch) => AckWait::Outcome(outcome),
+        _ = &mut cancel_rx => AckWait::Cancelled,
+      };
+      match ack_wait {
+        AckWait::Outcome(AckOutcome::Acked) => {}
+        AckWait::Outcome(AckOutcome::Legacy) => {
+          eprintln!("[dispatch] task={task_id} ack endpoint 404: legacy single-phase claim");
         }
-        eprintln!(
-          "[dispatch] task={task_id} epoch={epoch} dropped: ack outcome unknown ({e}); release queued for next poll"
-        );
-        return;
+        AckWait::Outcome(AckOutcome::Drop(e)) => {
+          let _ = runtime.take_cancel(&cancel_key);
+          eprintln!(
+            "[dispatch] task={task_id} epoch={epoch} dropped: ack rejected ({e}); not executing"
+          );
+          return;
+        }
+        AckWait::Outcome(AckOutcome::DropAmbiguous(e)) => {
+          let _ = runtime.take_cancel(&cancel_key);
+          // Ack may have landed: release explicitly on the next poll so the
+          // task requeues now instead of locking its lease.
+          if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
+            pending.push((task_id.clone(), epoch));
+          }
+          eprintln!(
+            "[dispatch] task={task_id} epoch={epoch} dropped: ack outcome unknown ({e}); release queued for next poll"
+          );
+          return;
+        }
+        AckWait::Cancelled => {
+          let _ = runtime.take_cancel(&cancel_key);
+          if runtime.generation.load(Ordering::SeqCst) != gen_id {
+            // stop()/reconfigure fired the cancel, not a user cancel: the
+            // ack may have landed, so release for requeue instead of
+            // reporting cancelled to the old server.
+            if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
+              pending.push((task_id.clone(), epoch));
+            }
+            eprintln!(
+              "[dispatch] task={task_id} epoch={epoch} dropped during ack: stale generation; release queued"
+            );
+            return;
+          }
+          // Genuine cancel during ack: never executed, so no residual.
+          // The epoch fences this report if the ack never landed and the
+          // task was already reclaimed under a newer epoch.
+          eprintln!("[dispatch] task={task_id} epoch={epoch} cancelled during ack; not executing");
+          report_result(
+            &client,
+            log_dir.as_deref(),
+            &task_id,
+            epoch,
+            "cancelled",
+            None,
+            Some("cancelled".to_string()),
+            false,
+            Some(&prompt),
+          )
+          .await;
+          runtime.set_status(gen_id, |s| {
+            s.handled_count = s.handled_count.saturating_add(1);
+          });
+          return;
+        }
       }
-    },
+    }
     None => {
       // Poll task carried no epoch (old Worker): cannot ack or fence.
       // Execute legacy-style; Worker side must add epoch to the poll task.
@@ -863,6 +956,7 @@ async fn execute_task(
     // Stopped/reconfigured during ack: acked but not executed. The unacked
     // reclaim no longer applies, so queue an explicit release for the
     // next poll (new generation) instead of locking the lease.
+    let _ = runtime.take_cancel(&cancel_key);
     if let Some(epoch) = epoch_opt {
       if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
         pending.push((task_id.clone(), epoch));
@@ -871,23 +965,31 @@ async fn execute_task(
     eprintln!("[dispatch] task={task_id} dropped post-ack: stale generation; release queued");
     return;
   }
-  let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-  if let Ok(mut map) = runtime.cancels.lock() {
-    map.insert(task_id.clone(), cancel_tx);
-  }
-  // Close the stop() race: if stop() ran between the generation check above
-  // and registering our cancel sender, its drain missed us and nothing would
-  // ever fire this cancel. Recheck after registering; if already stopped,
-  // fire our own cancel immediately and do not execute.
-  if runtime.generation.load(Ordering::SeqCst) != gen_id {
-    if let Ok(mut map) = runtime.cancels.lock() {
-      if let Some(tx) = map.remove(&task_id) {
-        let _ = tx.send(());
-      }
+  // Cancel that landed after ack completed but before execution starts
+  // (select above already consumed the ack-phase race): honour it here
+  // instead of letting the execution future race its first send.
+  match cancel_rx.try_recv() {
+    Ok(()) | Err(oneshot::error::TryRecvError::Closed) => {
+      let _ = runtime.take_cancel(&cancel_key);
+      eprintln!("[dispatch] task={task_id} epoch={epoch} cancelled before execute; not executing");
+      report_result(
+        &client,
+        log_dir.as_deref(),
+        &task_id,
+        epoch,
+        "cancelled",
+        None,
+        Some("cancelled".to_string()),
+        false,
+        Some(&prompt),
+      )
+      .await;
+      runtime.set_status(gen_id, |s| {
+        s.handled_count = s.handled_count.saturating_add(1);
+      });
+      return;
     }
-    drop(cancel_rx);
-    eprintln!("[dispatch] task={task_id} dropped pre-execute: stale generation");
-    return;
+    Err(oneshot::error::TryRecvError::Empty) => {}
   }
   let exec_started = std::time::Instant::now();
 
@@ -954,19 +1056,17 @@ async fn execute_task(
       Err(e) => ("error", None, Some(format!("执行任务异常结束: {e}"))),
     },
     _ = tokio::time::sleep(TASK_TIMEOUT) => {
-      if let Ok(mut map) = runtime.cancels.lock() {
-        if let Some(tx) = map.remove(&task_id) {
-          let _ = tx.send(());
-        }
+      if let Some(tx) = runtime.take_cancel(&cancel_key) {
+        let _ = tx.send(());
       }
       let _ = tokio::time::timeout(Duration::from_secs(10), &mut join).await;
       ("error", None, Some("timeout: 超过 840 秒未完成".to_string()))
     }
   };
 
-  if let Ok(mut map) = runtime.cancels.lock() {
-    map.remove(&task_id);
-  }
+  // Remove only our own (task_id, epoch, gen) entry: a same-id reclaim's
+  // cancel sender must survive this execution's cleanup.
+  let _ = runtime.take_cancel(&cancel_key);
   // P0-2: work may still be running on the account(s) after we report:
   // group runs at/after 770s or partial results, single-account
   // cancel/timeout. The Worker must not assume the account is idle.
@@ -976,7 +1076,9 @@ async fn execute_task(
     .as_deref()
     .is_some_and(|t| t.starts_with("[超时返回"));
   let residual_possible = if kind == "group" {
-    elapsed_secs >= 770 || partial
+    // Group cancel only stops our wait; member turns / commander rounds
+    // already dispatched may keep running on the accounts.
+    outcome.0 == "cancelled" || elapsed_secs >= 770 || partial
   } else {
     outcome.0 == "cancelled"
       || outcome
@@ -1020,8 +1122,26 @@ async fn run_dispatch_worker(
       return;
     }
   };
+  // Never follow redirects: a 3xx from a wrong/mitm address must not
+  // bounce the bearer token + task payloads to another origin. A redirect
+  // response surfaces as a non-2xx error instead.
+  let http = match reqwest::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+  {
+    Ok(c) => c,
+    Err(e) => {
+      runtime.set_status(gen_id, |s| {
+        s.running = false;
+        s.connected = false;
+        s.state_label = "派活 HTTP 客户端初始化失败".to_string();
+        s.last_error = Some(format!("{e}"));
+      });
+      return;
+    }
+  };
   let client = Arc::new(Client {
-    http: reqwest::Client::new(),
+    http,
     base,
     token: cfg.token.trim().to_string(),
   });
@@ -1090,10 +1210,18 @@ async fn run_dispatch_worker(
       Err(_) => None,
     };
     let can_claim = permit.is_some();
+    // Includes ack-phase tasks (registered before ack). Deduped: the same
+    // id may have an old-epoch and a reclaimed execution in flight.
     let running_ids: Vec<String> = runtime
       .cancels
       .lock()
-      .map(|m| m.keys().cloned().collect())
+      .map(|m| {
+        let mut seen = HashSet::new();
+        m.keys()
+          .filter(|k| seen.insert(k.0.clone()))
+          .map(|k| k.0.clone())
+          .collect()
+      })
       .unwrap_or_default();
     let ack_release_ids: Vec<Value> = runtime
       .pending_ack_releases
@@ -1155,8 +1283,15 @@ async fn run_dispatch_worker(
         if let Some(cancel_ids) = value.get("cancel_ids").and_then(|v| v.as_array()) {
           if let Ok(mut map) = runtime.cancels.lock() {
             for id in cancel_ids.iter().filter_map(|v| v.as_str()) {
-              if let Some(tx) = map.remove(id) {
-                let _ = tx.send(());
+              // cancel_ids carries only the id: fire every in-flight
+              // execution of it (ack-phase, current epoch, and any
+              // superseded old-epoch run still executing locally).
+              let keys: Vec<CancelKey> =
+                map.keys().filter(|k| k.0 == id).cloned().collect();
+              for key in keys {
+                if let Some(tx) = map.remove(&key) {
+                  let _ = tx.send(());
+                }
               }
             }
           }

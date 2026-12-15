@@ -1333,8 +1333,19 @@ impl SessionManager {
     locked: &InnerState,
     g_idx: usize,
   ) -> Vec<(AccountKey, String)> {
+    // Dispatch whitelist guard: while a dispatch group run is live (or in
+    // its residual window), non-dispatch-allowed members are never
+    // eligible, so every round's dispatch re-checks the whitelist and a
+    // member added mid-run cannot receive the dispatch prompt. All group
+    // dispatch paths (initial targets, commander workers, A2A hops,
+    // failover) select from this eligible list.
+    let dispatch_guarded =
+      super::bridges_im::dispatch_group_guarded(&locked.store.group_chats[g_idx].id);
     let mut eligible_members = Vec::new();
     for member in &locked.store.group_chats[g_idx].members {
+      if dispatch_guarded && !member.provider_id.is_dispatch_allowed() {
+        continue;
+      }
       if member.provider_id.is_external() {
         if let Some(ext) = locked
           .store

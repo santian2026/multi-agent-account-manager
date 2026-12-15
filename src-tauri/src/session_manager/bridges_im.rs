@@ -1,5 +1,106 @@
 use super::*;
 
+use std::collections::HashMap as StdHashMap;
+use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering as StdOrdering};
+use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
+
+// ---- Dispatch group whitelist guard (TOCTOU) ------------------------------
+// A dispatch group run checks member whitelist once before sending, but
+// later rounds (commander worker dispatch, A2A relay hops, failover)
+// recompute eligible members from the CURRENT group roster: a
+// non-whitelist member (api/cli external, grok/instinct/custom-*) added
+// mid-run would receive the dispatch prompt in a later round. While a
+// guard entry for the group is live, collect_group_eligible_members_locked
+// excludes non-dispatch-allowed members, so every round's dispatch
+// re-checks the whitelist at dispatch time. Entries are
+// (token, expiry_ms); a run that finishes cleanly removes its entry, a
+// cancelled/timed-out run leaves it until expiry because already
+// dispatched member turns may keep running (residual) and their later
+// rounds must stay filtered. Side effect, bounded by expiry: manual
+// sends to the same group during the guard window also skip
+// non-whitelist members.
+static DISPATCH_GUARDED_GROUPS: StdOnceLock<StdMutex<StdHashMap<String, Vec<(u64, u64)>>>> =
+  StdOnceLock::new();
+static DISPATCH_GUARD_SEQ: StdAtomicU64 = StdAtomicU64::new(1);
+/// How long the guard outlives a cancelled/timed-out wait.
+const DISPATCH_GUARD_RESIDUAL_MS: u64 = 900_000;
+
+fn dispatch_guarded_groups() -> &'static StdMutex<StdHashMap<String, Vec<(u64, u64)>>> {
+  DISPATCH_GUARDED_GROUPS.get_or_init(|| StdMutex::new(StdHashMap::new()))
+}
+
+pub(super) fn dispatch_group_guarded(group_id: &str) -> bool {
+  let Ok(mut map) = dispatch_guarded_groups().lock() else {
+    return false;
+  };
+  let now = now_ms();
+  match map.get_mut(group_id) {
+    Some(entries) => {
+      entries.retain(|(_, expiry)| *expiry > now);
+      let live = !entries.is_empty();
+      if !live {
+        map.remove(group_id);
+      }
+      live
+    }
+    None => false,
+  }
+}
+
+struct DispatchGroupGuard {
+  group_id: String,
+  token: u64,
+  completed: bool,
+}
+
+impl DispatchGroupGuard {
+  fn register(group_id: &str, ttl_ms: u64) -> Self {
+    let token = DISPATCH_GUARD_SEQ.fetch_add(1, StdOrdering::SeqCst);
+    if let Ok(mut map) = dispatch_guarded_groups().lock() {
+      map
+        .entry(group_id.to_string())
+        .or_default()
+        .push((token, now_ms().saturating_add(ttl_ms)));
+    }
+    Self {
+      group_id: group_id.to_string(),
+      token,
+      completed: false,
+    }
+  }
+
+  /// The run finished and no dispatched work remains: lift the guard now
+  /// instead of at expiry.
+  fn mark_completed(&mut self) {
+    self.completed = true;
+  }
+}
+
+impl Drop for DispatchGroupGuard {
+  fn drop(&mut self) {
+    let Ok(mut map) = dispatch_guarded_groups().lock() else {
+      return;
+    };
+    if let Some(entries) = map.get_mut(&self.group_id) {
+      if self.completed {
+        entries.retain(|(token, _)| *token != self.token);
+      } else {
+        // Cancel/timeout: residual rounds may still dispatch; keep this
+        // entry filtering for a bounded residual window.
+        let expiry = now_ms().saturating_add(DISPATCH_GUARD_RESIDUAL_MS);
+        for (token, exp) in entries.iter_mut() {
+          if *token == self.token {
+            *exp = (*exp).max(expiry);
+          }
+        }
+      }
+      if entries.is_empty() {
+        map.remove(&self.group_id);
+      }
+    }
+  }
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
@@ -758,7 +859,19 @@ impl SessionManager {
         }
       }
     }
-    let (_, user_msg_id) = self
+    // Register the whitelist guard before dispatching: from here on every
+    // round's eligible-member computation excludes non-whitelist members,
+    // including any added mid-run (see DispatchGroupGuard). TTL covers the
+    // wait deadline plus slack; Drop extends it on cancel/timeout.
+    let mut dispatch_guard = if reject_external_members {
+      Some(DispatchGroupGuard::register(
+        group_id,
+        deadline_secs.max(10).saturating_mul(1000).saturating_add(60_000),
+      ))
+    } else {
+      None
+    };
+    let (_, user_msg_id) = match self
       .send_group_message_inner(
         app,
         group_id.to_string(),
@@ -769,7 +882,17 @@ impl SessionManager {
         None,
         None,
       )
-      .await?;
+      .await
+    {
+      Ok(v) => v,
+      Err(e) => {
+        // Nothing was dispatched: lift the guard immediately.
+        if let Some(guard) = dispatch_guard.as_mut() {
+          guard.mark_completed();
+        }
+        return Err(e);
+      }
+    };
 
     let deadline =
       tokio::time::Instant::now() + std::time::Duration::from_secs(deadline_secs.max(10));
@@ -834,6 +957,13 @@ impl SessionManager {
 
       let timed_out = tokio::time::Instant::now() >= deadline;
       if idle_ticks >= idle_ticks_needed.max(1) || timed_out {
+        if !timed_out {
+          // Idle finish: no dispatched work remains, lift the guard now.
+          // On timeout the guard stays until its residual expiry.
+          if let Some(guard) = dispatch_guard.as_mut() {
+            guard.mark_completed();
+          }
+        }
         if finished_replies.is_empty() {
           if let Some(err) = first_err {
             return Err(err);
@@ -997,6 +1127,25 @@ impl SessionManager {
     Ok((snap, statuses))
   }
 
+
+  #[cfg(desktop)]
+  pub fn autostart_intent(&self) -> bool {
+    self.autostart_intent.load(std::sync::atomic::Ordering::SeqCst)
+  }
+
+  #[cfg(desktop)]
+  pub async fn set_autostart_intent(&self, enabled: bool) -> Result<(), String> {
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.autostart_enabled = enabled;
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+    }
+    self
+      .autostart_intent
+      .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+  }
 
   #[cfg(desktop)]
   pub async fn get_dispatch_status(&self) -> crate::storage::DispatchBridgeStatus {
