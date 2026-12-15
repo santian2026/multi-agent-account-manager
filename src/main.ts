@@ -391,8 +391,10 @@ type ModalMode =
       bridgeMessage?: string | null;
       imStatuses?: ImChannelRuntimeStatus[];
       dispatchStatus?: DispatchBridgeStatus | null;
+      dispatchStatusFailed?: boolean;
       dispatchDraft?: DispatchBridgeConfig | null;
       dispatchSaving?: boolean;
+      dispatchClearConfirm?: boolean;
       dispatchMessage?: string | null;
       imEditing?: ImChannelConfig | null;
       imSaving?: boolean;
@@ -5911,7 +5913,7 @@ function isModalCloseBlocked(m: ModalMode): boolean {
     return Boolean(m.saving);
   }
   if (m.kind === "settings") {
-    return Boolean(m.saving || m.bridgeSaving || m.imSaving);
+    return Boolean(m.saving || m.bridgeSaving || m.imSaving || m.dispatchSaving);
   }
   if (m.kind === "sync") {
     return Boolean(
@@ -15995,8 +15997,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       bridgeMessage: null,
       imStatuses: [],
       dispatchStatus: null,
+      dispatchStatusFailed: false,
       dispatchDraft: null,
       dispatchSaving: false,
+      dispatchClearConfirm: false,
       dispatchMessage: null,
       imEditing: null,
       imSaving: false,
@@ -16027,10 +16031,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .then((st) => {
           if (modal === openingModal && modal.kind === "settings") {
             modal.dispatchStatus = st;
+            modal.dispatchStatusFailed = false;
             render();
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          // 状态没拿到就标未知，不按启用开关假报运行；轮询会继续重试。
+          if (modal === openingModal && modal.kind === "settings" && !modal.dispatchStatus) {
+            modal.dispatchStatusFailed = true;
+            render();
+          }
+        });
       startImStatusPolling(openingModal);
     }
   };
@@ -20952,6 +20963,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     } else if (currentModal.kind === "settings") {
       if (currentModal.saving || currentModal.pickingDownloadDirectory) return;
+      if (currentModal.dispatchSaving) {
+        currentModal.error = t("直调派活正在保存，请稍候再点保存");
+        render();
+        return;
+      }
+      // 页脚保存前先收拢派活草稿（DOM 现值优先，其次 stash），
+      // 避免 render 重建/保存后关窗把未点卡片保存的地址/口令/开关丢掉。
+      const dispatchDraft = collectDispatchDraft(currentModal);
+      if (dispatchDraft) currentModal.dispatchDraft = dispatchDraft;
+      const dispatchDirty = Boolean(
+        dispatchDraft &&
+          snapshot &&
+          !isMobilePlatform(snapshot.platform) &&
+          isDispatchDraftDirty(dispatchDraft, snapshot.settings.dispatchBridge)
+      );
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -20993,6 +21019,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             ? currentModal.downloadDirectory
             : undefined,
         });
+        if (saved && dispatchDirty && dispatchDraft) {
+          // 与卡片保存共用同一落盘路径；失败不关窗，草稿留在 dispatchDraft 待修正重试。
+          try {
+            await saveDispatchDraft(currentModal, dispatchDraft);
+            currentModal.dispatchMessage = t("已保存直调派活配置");
+          } catch (dispatchErr) {
+            currentModal.error = String(dispatchErr);
+            saved = false;
+          }
+        }
         if (saved && bridgeChanged) {
           try {
             const bridgeRes = await invoke<BrowserBridgeUpdateResponse>(
@@ -22573,12 +22609,21 @@ function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings"
         if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
         const strip = (v: DispatchBridgeStatus | null | undefined) =>
           JSON.stringify(v ? { ...v, lastPollAtMs: null } : null);
-        if (strip(st) !== strip(targetModal.dispatchStatus)) {
+        const wasFailed = Boolean(targetModal.dispatchStatusFailed);
+        targetModal.dispatchStatusFailed = false;
+        if (wasFailed || strip(st) !== strip(targetModal.dispatchStatus)) {
           targetModal.dispatchStatus = st;
           render();
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        // 还没有真实状态时标未知；已有真实状态则保留，不被一次轮询失败冲掉。
+        if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
+        if (!targetModal.dispatchStatus && !targetModal.dispatchStatusFailed) {
+          targetModal.dispatchStatusFailed = true;
+          render();
+        }
+      });
   }, 2000);
 }
 
@@ -22622,6 +22667,125 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     qqClientSecret: "",
     qqSandbox: false,
   };
+}
+
+// 三天直调派活草稿：tokenSet 是已保存状态、clearToken 是清口令意图，
+// 两者都不是输入框现值，stash/恢复/快照刷新时必须随草稿一起保留。
+function dispatchSavedConfig(
+  saved: DispatchBridgeConfig | null | undefined
+): DispatchBridgeConfig {
+  return {
+    enabled: Boolean(saved?.enabled),
+    serverUrl: saved?.serverUrl ?? "",
+    tokenSet: Boolean(saved?.tokenSet),
+    clearToken: false,
+    // 快照里的 token 已被后端掩码为空串，留空保存表示保留已存口令。
+    token: "",
+    pollIntervalSecs: saved?.pollIntervalSecs ?? 5,
+  };
+}
+
+function withDispatchSavedFlags(
+  draft: DispatchBridgeConfig,
+  saved: DispatchBridgeConfig | null | undefined
+): DispatchBridgeConfig {
+  const token = draft.token ?? "";
+  return {
+    enabled: Boolean(draft.enabled),
+    serverUrl: draft.serverUrl ?? "",
+    // 草稿 stash 时带上的 tokenSet 优先；旧草稿缺失时回落快照，不误报未保存。
+    tokenSet: draft.tokenSet ?? saved?.tokenSet ?? false,
+    // 清口令意图随草稿保留；填了新口令视为撤销清除。
+    clearToken: Boolean(draft.clearToken) && !token.trim(),
+    token,
+    pollIntervalSecs: draft.pollIntervalSecs ?? saved?.pollIntervalSecs ?? 5,
+  };
+}
+
+// 收拢当前派活草稿：派活小节在 DOM 里时读现值（并保全 flags），
+// 切到其它页签时用 stash 的草稿；从未触碰且不在 DOM 时返回 null。
+function collectDispatchDraft(
+  cur: Extract<ModalMode, { kind: "settings" }>
+): DispatchBridgeConfig | null {
+  const saved = snapshot?.settings.dispatchBridge;
+  const enabledEl = document.querySelector<HTMLInputElement>("#modal-dispatch-enabled-checkbox");
+  const urlEl = document.querySelector<HTMLInputElement>("#modal-dispatch-url-input");
+  const tokenEl = document.querySelector<HTMLInputElement>("#modal-dispatch-token-input");
+  const pollEl = document.querySelector<HTMLInputElement>("#modal-dispatch-poll-input");
+  if (!enabledEl && !urlEl && !tokenEl && !pollEl) {
+    return cur.dispatchDraft ? withDispatchSavedFlags(cur.dispatchDraft, saved) : null;
+  }
+  const base = cur.dispatchDraft
+    ? withDispatchSavedFlags(cur.dispatchDraft, saved)
+    : dispatchSavedConfig(saved);
+  const poll = Number.parseInt(pollEl?.value ?? "", 10);
+  const token = tokenEl ? tokenEl.value : base.token;
+  return {
+    enabled: enabledEl ? enabledEl.checked : base.enabled,
+    serverUrl: urlEl ? urlEl.value : base.serverUrl,
+    tokenSet: base.tokenSet,
+    clearToken: Boolean(base.clearToken) && !token.trim(),
+    token,
+    pollIntervalSecs: Number.isFinite(poll) ? poll : base.pollIntervalSecs,
+  };
+}
+
+function isDispatchDraftDirty(
+  draft: DispatchBridgeConfig,
+  saved: DispatchBridgeConfig | null | undefined
+): boolean {
+  const base = dispatchSavedConfig(saved);
+  const d = withDispatchSavedFlags(draft, saved);
+  const normUrl = (u: string) => u.trim().replace(/\/+$/, "");
+  const normPoll = (n: number) =>
+    Number.isFinite(n) ? Math.max(3, Math.min(60, Math.round(n))) : 5;
+  return (
+    d.enabled !== base.enabled ||
+    normUrl(d.serverUrl) !== normUrl(base.serverUrl) ||
+    normPoll(d.pollIntervalSecs) !== normPoll(base.pollIntervalSecs) ||
+    Boolean(d.token.trim()) ||
+    Boolean(d.clearToken)
+  );
+}
+
+// 保存成功后草稿回到已保存状态：优先用响应快照，
+// 快照缺派活配置时按本次保存结果推导，不把已消费的 clearToken/旧 tokenSet 带回。
+function dispatchDraftAfterSave(
+  sent: DispatchBridgeConfig,
+  resSnapshot: ManagerSnapshot | null | undefined
+): DispatchBridgeConfig {
+  const saved = resSnapshot?.settings.dispatchBridge;
+  if (saved) return dispatchSavedConfig(saved);
+  return {
+    enabled: sent.clearToken ? false : sent.enabled,
+    serverUrl: sent.serverUrl,
+    tokenSet: sent.clearToken ? false : Boolean(sent.token.trim()) || Boolean(sent.tokenSet),
+    clearToken: false,
+    token: "",
+    pollIntervalSecs: sent.pollIntervalSecs,
+  };
+}
+
+// 卡片保存/清口令/页脚保存共用落盘路径。失败时草稿（含 clearToken 意图）留在
+// cur.dispatchDraft，调用方负责报错且不关窗；本函数不 render。
+async function saveDispatchDraft(
+  cur: Extract<ModalMode, { kind: "settings" }>,
+  cfg: DispatchBridgeConfig
+): Promise<DispatchSaveResponse> {
+  cur.dispatchDraft = cfg;
+  cur.dispatchSaving = true;
+  cur.dispatchMessage = null;
+  cur.error = undefined;
+  try {
+    const res = await invoke<DispatchSaveResponse>("save_dispatch_config", { config: cfg });
+    snapshot = res.snapshot;
+    cur.dispatchStatus = res.status;
+    cur.dispatchStatusFailed = false;
+    cur.dispatchDraft = dispatchDraftAfterSave(cfg, res.snapshot);
+    return res;
+  } finally {
+    cur.dispatchSaving = false;
+  }
 }
 
 function renderImChannelsSettingsCard(
@@ -22849,20 +23013,32 @@ function renderImChannelsSettingsCard(
       })()
     : "";
 
-  const dispatchCfg: DispatchBridgeConfig = m.dispatchDraft ??
-    state.settings.dispatchBridge ?? {
-      enabled: false,
-      serverUrl: "",
-      token: "",
-      pollIntervalSecs: 5,
-    };
-  const dispatchSt = m.dispatchStatus;
+  // 草稿恢复时合并已保存 flags，快照刷新不冲掉 tokenSet/clearToken。
+  const dispatchCfg: DispatchBridgeConfig = m.dispatchDraft
+    ? withDispatchSavedFlags(m.dispatchDraft, state.settings.dispatchBridge)
+    : dispatchSavedConfig(state.settings.dispatchBridge);
+  const dispatchSt = m.dispatchStatus ?? null;
   const dispatchSaving = saving || Boolean(m.dispatchSaving);
+  // 状态未加载/拿不到时显加载中/未知，绝不按启用开关假报正在运行/已连接；
+  // 只有真实状态（stateLabel/connected/running）才显运行类文案。
+  const dispatchStatusLabel = dispatchSt
+    ? dispatchSt.stateLabel ||
+      (dispatchSt.connected
+        ? t("已连接")
+        : dispatchSt.running
+          ? t("正在运行")
+          : t("状态未知"))
+    : m.dispatchStatusFailed
+      ? t("状态未知")
+      : t("加载中…");
+  const dispatchDirty = m.dispatchDraft
+    ? isDispatchDraftDirty(m.dispatchDraft, state.settings.dispatchBridge)
+    : false;
   const dispatchHtml = `
     <div class="im-channel-editor">
       <div class="setting-field-head">
         <strong>${tHtml("三天直调派活")}</strong>
-        <span class="shortcut-status-pill ${dispatchSt?.connected ? "ok" : dispatchSt?.lastError ? "err" : ""}" title="${escapeHtml(dispatchSt?.lastError ?? "")}">${escapeHtml(dispatchSt?.stateLabel || (dispatchCfg.enabled ? t("正在运行") : t("未启用")))}</span>
+        <span class="shortcut-status-pill ${dispatchSt?.connected ? "ok" : dispatchSt?.lastError ? "err" : ""}" title="${escapeHtml(dispatchSt?.lastError ?? "")}">${escapeHtml(dispatchStatusLabel)}</span>
       </div>
       <div class="modal-hint">${tHtml("桌面端主动轮询自建派活服务器领取任务，本地执行后回传结果。不开入站端口，不启用电脑操控。桌面派活口令只许领任务/回传，不能建任务或读历史；与助手口令分开设置。")}</div>
       <label class="setting-row" for="modal-dispatch-enabled-checkbox">
@@ -22880,7 +23056,7 @@ function renderImChannelsSettingsCard(
         </div>
         <div>
           <label class="bridge-sub-label" for="modal-dispatch-token-input">${tHtml("桌面派活口令（至少 24 位，与助手口令是不同一串）")}</label>
-          <input id="modal-dispatch-token-input" class="modal-input" type="password" autocomplete="off" placeholder="${dispatchCfg.tokenSet ? tHtml("已保存，留空不修改") : tHtml("填桌面派活口令")}" value="${escapeHtml(dispatchCfg.token)}" ${dispatchSaving ? "disabled" : ""} />
+          <input id="modal-dispatch-token-input" class="modal-input" type="password" autocomplete="off" placeholder="${dispatchCfg.clearToken ? tHtml("口令待清除，保存后生效") : dispatchCfg.tokenSet ? tHtml("已保存，留空不修改") : tHtml("填桌面派活口令")}" value="${escapeHtml(dispatchCfg.token)}" ${dispatchSaving ? "disabled" : ""} />
         </div>
       </div>
       <div class="bridge-grid">
@@ -22890,14 +23066,16 @@ function renderImChannelsSettingsCard(
         </div>
         <div>
           <label class="bridge-sub-label">${tHtml("已处理任务")}</label>
-          <div class="modal-hint">${dispatchSt?.handledCount ?? 0}</div>
+          <div class="modal-hint">${dispatchSt ? dispatchSt.handledCount : "—"}</div>
         </div>
       </div>
       ${dispatchSt?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(dispatchSt.lastError)}</div>` : ""}
       ${m.dispatchMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.dispatchMessage)}</div>` : ""}
+      ${dispatchCfg.clearToken ? `<div class="modal-hint error-hint">${tHtml("桌面派活口令待清除：点「保存直调派活」或页脚「保存」后生效，点「撤销清除口令」可取消。")}</div>` : dispatchDirty ? `<div class="modal-hint">${tHtml("直调派活有未保存修改，点「保存直调派活」或页脚「保存」都会一并保存。")}</div>` : ""}
+      ${m.dispatchClearConfirm && dispatchCfg.tokenSet && !dispatchCfg.clearToken ? `<div class="modal-hint error-hint">${tHtml("确认清除桌面派活口令？清除后直调派活将停用，重新启用需再次填写口令。")}</div>` : ""}
       <div class="bridge-actions-row">
         <button id="modal-dispatch-save-btn" class="btn mini-test-btn primary" type="button" ${dispatchSaving ? "disabled" : ""}>${m.dispatchSaving ? t("保存中...") : t("保存直调派活")}</button>
-        ${dispatchCfg.tokenSet ? `<button id="modal-dispatch-clear-token-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("清除桌面口令")}</button>` : ""}
+        ${dispatchCfg.clearToken ? `<button id="modal-dispatch-undo-clear-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("撤销清除口令")}</button>` : dispatchCfg.tokenSet ? (m.dispatchClearConfirm ? `<button id="modal-dispatch-clear-confirm-btn" class="btn mini-test-btn danger" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("确认清除口令")}</button><button id="modal-dispatch-clear-cancel-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("取消")}</button>` : `<button id="modal-dispatch-clear-token-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("清除桌面口令")}</button>`) : ""}
       </div>
     </div>
   `;
@@ -22985,31 +23163,34 @@ function bindImChannelEvents(): void {
     openEditorForKind("qq_bot");
   });
 
-  const readDispatchDraft = (): DispatchBridgeConfig | null => {
-    if (modal.kind !== "settings" || !snapshot) return null;
-    const base: DispatchBridgeConfig = modal.dispatchDraft ??
-      snapshot.settings.dispatchBridge ?? {
-        enabled: false,
-        serverUrl: "",
-        token: "",
-        pollIntervalSecs: 5,
-      };
-    const enabledEl = document.querySelector<HTMLInputElement>("#modal-dispatch-enabled-checkbox");
-    const urlEl = document.querySelector<HTMLInputElement>("#modal-dispatch-url-input");
-    const tokenEl = document.querySelector<HTMLInputElement>("#modal-dispatch-token-input");
-    const pollEl = document.querySelector<HTMLInputElement>("#modal-dispatch-poll-input");
-    const poll = Number.parseInt(pollEl?.value ?? "", 10);
-    return {
-      enabled: enabledEl ? enabledEl.checked : base.enabled,
-      serverUrl: urlEl ? urlEl.value : base.serverUrl,
-      token: tokenEl ? tokenEl.value : base.token,
-      pollIntervalSecs: Number.isFinite(poll) ? poll : base.pollIntervalSecs,
-    };
-  };
   const stashDispatchDraft = () => {
     if (modal.kind !== "settings") return;
-    const draft = readDispatchDraft();
+    // collectDispatchDraft 保全 tokenSet/clearToken，stash 不丢已保存状态与清口令意图。
+    const draft = collectDispatchDraft(modal);
     if (draft) modal.dispatchDraft = draft;
+  };
+  const runDispatchCardSave = (
+    cur: Extract<ModalMode, { kind: "settings" }>,
+    cfg: DispatchBridgeConfig,
+    okMsg: string
+  ) => {
+    cur.dispatchClearConfirm = false;
+    cur.dispatchDraft = cfg;
+    cur.dispatchSaving = true;
+    cur.dispatchMessage = null;
+    cur.error = undefined;
+    render();
+    void saveDispatchDraft(cur, cfg)
+      .then(() => {
+        if (modal === cur) cur.dispatchMessage = okMsg;
+      })
+      .catch((err) => {
+        // 失败保留草稿（含 clearToken 意图），可改后重试或撤销清除。
+        if (modal === cur) cur.error = String(err);
+      })
+      .finally(() => {
+        if (modal === cur) render();
+      });
   };
   for (const sel of [
     "#modal-dispatch-enabled-checkbox",
@@ -23020,69 +23201,46 @@ function bindImChannelEvents(): void {
     document.querySelector(sel)?.addEventListener("input", stashDispatchDraft);
     document.querySelector(sel)?.addEventListener("change", stashDispatchDraft);
   }
+  // 清除口令先弹确认：第一下只进入确认态，取消不清除，确认才落盘。
   document.querySelector("#modal-dispatch-clear-token-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.dispatchSaving) return;
+    stashDispatchDraft();
+    modal.dispatchClearConfirm = true;
+    render();
+  });
+  document.querySelector("#modal-dispatch-clear-cancel-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.dispatchSaving) return;
+    modal.dispatchClearConfirm = false;
+    render();
+  });
+  document.querySelector("#modal-dispatch-undo-clear-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.dispatchSaving) return;
+    const draft = collectDispatchDraft(modal);
+    if (draft) {
+      draft.clearToken = false;
+      modal.dispatchDraft = draft;
+    }
+    modal.dispatchClearConfirm = false;
+    modal.dispatchMessage = t("已撤销清除桌面派活口令");
+    render();
+  });
+  document.querySelector("#modal-dispatch-clear-confirm-btn")?.addEventListener("click", () => {
     if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
     const cur = modal;
-    const cfg = readDispatchDraft();
+    const cfg = collectDispatchDraft(cur);
     if (!cfg) return;
     // Explicit clear: backend drops stored token and disables dispatch.
     cfg.clearToken = true;
     cfg.token = "";
     cfg.enabled = false;
-    cur.dispatchDraft = cfg;
-    cur.dispatchSaving = true;
-    cur.dispatchMessage = null;
-    cur.error = undefined;
-    render();
-    void invoke<DispatchSaveResponse>("save_dispatch_config", { config: cfg })
-      .then((res) => {
-        snapshot = res.snapshot;
-        if (modal === cur) {
-          cur.dispatchStatus = res.status;
-          cur.dispatchDraft = res.snapshot.settings.dispatchBridge ?? cfg;
-          cur.dispatchMessage = t("已清除桌面派活口令并停用直调派活");
-        }
-      })
-      .catch((err) => {
-        if (modal === cur) cur.error = String(err);
-      })
-      .finally(() => {
-        if (modal === cur) {
-          cur.dispatchSaving = false;
-          render();
-        }
-      });
+    runDispatchCardSave(cur, cfg, t("已清除桌面派活口令并停用直调派活"));
   });
   document.querySelector("#modal-dispatch-save-btn")?.addEventListener("click", () => {
     if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
     const cur = modal;
-    const cfg = readDispatchDraft();
+    const cfg = collectDispatchDraft(cur);
     if (!cfg) return;
-    cur.dispatchDraft = cfg;
-    cur.dispatchSaving = true;
-    cur.dispatchMessage = null;
-    cur.error = undefined;
-    render();
-    void invoke<DispatchSaveResponse>("save_dispatch_config", { config: cfg })
-      .then((res) => {
-        snapshot = res.snapshot;
-        if (modal === cur) {
-          cur.dispatchStatus = res.status;
-          cur.dispatchDraft = res.snapshot.settings.dispatchBridge ?? cfg;
-          cur.dispatchMessage = t("已保存直调派活配置");
-        }
-      })
-      .catch((err) => {
-        if (modal === cur) {
-          cur.error = String(err);
-        }
-      })
-      .finally(() => {
-        if (modal === cur) {
-          cur.dispatchSaving = false;
-          render();
-        }
-      });
+    runDispatchCardSave(cur, cfg, t("已保存直调派活配置"));
   });
 
   document.querySelector<HTMLInputElement>("#modal-autostart-checkbox")?.addEventListener("change", (ev) => {

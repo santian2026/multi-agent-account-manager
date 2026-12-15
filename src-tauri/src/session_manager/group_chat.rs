@@ -1338,7 +1338,9 @@ impl SessionManager {
     // eligible, so every round's dispatch re-checks the whitelist and a
     // member added mid-run cannot receive the dispatch prompt. All group
     // dispatch paths (initial targets, commander workers, A2A hops,
-    // failover) select from this eligible list.
+    // failover) select from this eligible list. A poisoned guard registry
+    // reports guarded=true (fail-closed), so this filtering also holds
+    // when the registry lock is poisoned.
     let dispatch_guarded =
       super::bridges_im::dispatch_group_guarded(&locked.store.group_chats[g_idx].id);
     let mut eligible_members = Vec::new();
@@ -1528,7 +1530,40 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
+    Self::resolve_group_dispatch_targets_locked_opts(
+      locked,
+      group_id,
+      trimmed_content,
+      eligible_members,
+      target_members,
+      auto_channels,
+      now,
+      false,
+    )
+  }
+
+  /// With ignore_inline_mentions (dispatch-bridge path), @mentions in the
+  /// task body do not route: targets fall back to the explicit
+  /// target_members/auto_channels or the group workflow default
+  /// (commander / relay head / all members), so a dispatched prompt cannot
+  /// hijack routing past the commander. Manual sends keep @ routing.
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn resolve_group_dispatch_targets_locked_opts(
+    locked: &mut InnerState,
+    group_id: &str,
+    trimmed_content: &str,
+    eligible_members: &[(AccountKey, String)],
+    target_members: Option<Vec<AccountKey>>,
+    auto_channels: Option<Vec<String>>,
+    now: u64,
+    ignore_inline_mentions: bool,
+  ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
+    let (mention_all, mentioned_keys) = if ignore_inline_mentions {
+      (false, Vec::new())
+    } else {
+      Self::parse_at_mentions(trimmed_content, eligible_members)
+    };
     if mention_all {
       return Ok(
         eligible_members
@@ -1658,8 +1693,9 @@ impl SessionManager {
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     reply_to_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
+    // Manual group chat: inline @ routing stays enabled.
     self
-      .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id)
+      .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, false)
       .await
       .map(|(snap, _)| snap)
   }
@@ -1675,6 +1711,7 @@ impl SessionManager {
     sender_name_override: Option<String>,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     reply_to_id: Option<String>,
+    ignore_inline_mentions: bool,
   ) -> Result<(ManagerSnapshot, String), String> {
       let trimmed = content.trim().to_string();
       let atts = attachments.unwrap_or_default();
@@ -1726,11 +1763,19 @@ impl SessionManager {
 
         let ts = now_ms();
         let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
+        if ignore_inline_mentions && (mention_all || !mentioned.is_empty()) {
+          // Dispatch path: body @mentions are content, not routing. They
+          // must not set has_explicit_targets (which would suppress the
+          // commander pipeline) nor pick targets in resolve below.
+          eprintln!(
+            "[dispatch] group={group_id} ignored inline @mention routing in dispatch prompt (mention_all={mention_all}, mentioned={})",
+            mentioned.len()
+          );
+        }
         let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
-          || mention_all
-          || !mentioned.is_empty();
-        let target_accounts = Self::resolve_group_dispatch_targets_locked(
+          || (!ignore_inline_mentions && (mention_all || !mentioned.is_empty()));
+        let target_accounts = Self::resolve_group_dispatch_targets_locked_opts(
           &mut locked,
           &group_id,
           &trimmed,
@@ -1738,6 +1783,7 @@ impl SessionManager {
           target_members,
           auto_channels,
           ts,
+          ignore_inline_mentions,
         )?;
 
         let user_media = if atts.is_empty() {

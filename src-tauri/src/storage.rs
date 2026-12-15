@@ -12,6 +12,28 @@ mod database;
 pub use database::{AccountStorage, MessageWrites};
 pub const STORE_VERSION: u32 = 2;
 
+/// Account-store sentinel files. Any one of them existing in a data
+/// directory means that directory already holds account data (current
+/// SQLite store, legacy JSON store, or the JSON backup left after the
+/// JSON -> SQLite migration) and must never be overwritten or treated
+/// as empty by portable/legacy migration.
+pub const ACCOUNT_STORE_SENTINELS: [&str; 3] =
+  ["accounts.db", "accounts.json", "accounts.json.bak"];
+
+/// Marker written into the portable data dir when legacy migration was
+/// needed but failed. While it exists and no sentinel file is present,
+/// storage refuses to create a fresh empty store (which would seal the
+/// legacy data out forever); the next launch retries the migration.
+pub const PORTABLE_MIGRATION_FAILED_MARKER: &str = ".portable-migration-failed";
+
+pub fn has_account_store_data(dir: &Path) -> bool {
+  // A metadata error is treated as "data present": never migrate over,
+  // and never fall through to creating an empty store, on uncertainty.
+  ACCOUNT_STORE_SENTINELS
+    .iter()
+    .any(|name| dir.join(name).try_exists().unwrap_or(true))
+}
+
 fn default_true() -> bool {
   true
 }
@@ -1828,6 +1850,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     {
       settings.minimize_to_tray = minimize;
     }
+    if let Some(autostart) = settings_obj
+      .get("autostartEnabled")
+      .or_else(|| settings_obj.get("autostart_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.autostart_enabled = autostart;
+    }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
       .or_else(|| settings_obj.get("global_shortcut"))
@@ -2223,6 +2252,56 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         } else {
           dirty = true;
         }
+      }
+    }
+    if let Some(dispatch_val) = settings_obj
+      .get("dispatchBridge")
+      .or_else(|| settings_obj.get("dispatch_bridge"))
+    {
+      if let Some(dispatch_obj) = dispatch_val.as_object() {
+        // Mirror save_dispatch_config normalization so a hand-migrated
+        // config is indistinguishable from one saved through the UI,
+        // but never validate URL/token length here: dropping or
+        // disabling a stored config during migration would lose the
+        // dispatch setup; runtime validation reports problems visibly.
+        let mut cfg = DispatchBridgeConfig::default();
+        if let Some(v) = dispatch_obj.get("enabled").and_then(|v| v.as_bool()) {
+          cfg.enabled = v;
+        }
+        if let Some(v) = dispatch_obj
+          .get("serverUrl")
+          .or_else(|| dispatch_obj.get("server_url"))
+          .and_then(|v| v.as_str())
+        {
+          cfg.server_url = v.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(v) = dispatch_obj.get("token").and_then(|v| v.as_str()) {
+          cfg.token = v.trim().to_string();
+        }
+        if let Some(v) = dispatch_obj
+          .get("pollIntervalSecs")
+          .or_else(|| dispatch_obj.get("poll_interval_secs"))
+          .and_then(|v| v.as_u64())
+        {
+          cfg.poll_interval_secs = v.clamp(3, 60) as u16;
+        }
+        // clearToken is a UI-only intent that is never persisted as
+        // true; if an old file carries it, consume it exactly like
+        // the save path (drop token, disable) instead of reviving it.
+        let clear_token = dispatch_obj
+          .get("clearToken")
+          .or_else(|| dispatch_obj.get("clear_token"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+        if clear_token {
+          cfg.token.clear();
+          cfg.enabled = false;
+        }
+        cfg.clear_token = false;
+        cfg.token_set = !cfg.token.is_empty();
+        settings.dispatch_bridge = cfg;
+      } else if !dispatch_val.is_null() {
+        dirty = true;
       }
     }
     if let Some(order_arr) = settings_obj
@@ -3623,6 +3702,56 @@ mod tests {
     });
     let (migrated_high, _) = migrate_from_value(zoom_high).expect("migrate high zoom");
     assert_eq!(migrated_high.settings.ui_zoom_percent, 150);
+  }
+
+  #[test]
+  fn migrate_dispatch_bridge_and_autostart_camel_and_snake() {
+    let camel = json!({
+      "version": 1,
+      "accounts": [],
+      "settings": {
+        "autostartEnabled": true,
+        "dispatchBridge": {
+          "enabled": true,
+          "serverUrl": " https://dispatch.example.com/ ",
+          "token": " desktop-token-123 ",
+          "tokenSet": false,
+          "clearToken": false,
+          "pollIntervalSecs": 999
+        }
+      }
+    });
+    let (migrated, _) = migrate_from_value(camel).expect("migrate dispatch camel");
+    assert!(migrated.settings.autostart_enabled);
+    assert!(migrated.settings.dispatch_bridge.enabled);
+    assert_eq!(migrated.settings.dispatch_bridge.server_url, "https://dispatch.example.com");
+    assert_eq!(migrated.settings.dispatch_bridge.token, "desktop-token-123");
+    assert!(migrated.settings.dispatch_bridge.token_set);
+    assert!(!migrated.settings.dispatch_bridge.clear_token);
+    assert_eq!(migrated.settings.dispatch_bridge.poll_interval_secs, 60);
+
+    let snake = json!({
+      "version": 1,
+      "accounts": [],
+      "settings": {
+        "autostart_enabled": true,
+        "dispatch_bridge": {
+          "enabled": true,
+          "server_url": "https://dispatch.example.com",
+          "token": "desktop-token-456",
+          "clear_token": true,
+          "poll_interval_secs": 1
+        }
+      }
+    });
+    let (migrated_snake, _) = migrate_from_value(snake).expect("migrate dispatch snake");
+    assert!(migrated_snake.settings.autostart_enabled);
+    // Persisted clear_token is consumed like the save path, not revived.
+    assert!(!migrated_snake.settings.dispatch_bridge.enabled);
+    assert!(migrated_snake.settings.dispatch_bridge.token.is_empty());
+    assert!(!migrated_snake.settings.dispatch_bridge.token_set);
+    assert!(!migrated_snake.settings.dispatch_bridge.clear_token);
+    assert_eq!(migrated_snake.settings.dispatch_bridge.poll_interval_secs, 3);
   }
 
   #[test]

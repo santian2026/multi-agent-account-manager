@@ -1049,6 +1049,13 @@ async fn execute_task(
   let outcome = tokio::select! {
     joined = &mut join => match joined {
       Ok(Ok(text)) => ("done", Some(text), None),
+      // Group cancel with finished replies carries the annotated partial
+      // ("[超时返回：任务已取消…") as the error payload: keep it as the
+      // result under a cancelled status so the partial labelling is
+      // preserved and never upgraded to a clean done.
+      Ok(Err(e)) if e.starts_with("[超时返回") => {
+        ("cancelled", Some(e), Some("cancelled".to_string()))
+      }
       Ok(Err(e)) if e == "__CANCELLED__" || e.contains("已取消") => {
         ("cancelled", None, Some("cancelled".to_string()))
       }
@@ -1059,8 +1066,23 @@ async fn execute_task(
       if let Some(tx) = runtime.take_cancel(&cancel_key) {
         let _ = tx.send(());
       }
-      let _ = tokio::time::timeout(Duration::from_secs(10), &mut join).await;
-      ("error", None, Some("timeout: 超过 840 秒未完成".to_string()))
+      // Preserve any annotated partial the cancelled wait returns instead
+      // of discarding it; an unlabelled late text is labelled here so a
+      // timeout never surfaces as an unmarked complete result.
+      let partial_text = match tokio::time::timeout(Duration::from_secs(10), &mut join).await {
+        // Annotated cancel partial from the group wait.
+        Ok(Ok(Err(text))) if text.starts_with("[超时返回") => Some(text),
+        // Late text racing the cancel: label it, never report it clean.
+        Ok(Ok(Ok(text))) if !text.trim().is_empty() => Some(
+          if text.starts_with("[超时返回") {
+            text
+          } else {
+            format!("[超时返回：超过 840 秒未完成，以下为取消时已完成的部分结果，群内可能仍在执行]\n\n{text}")
+          },
+        ),
+        _ => None,
+      };
+      ("error", partial_text, Some("timeout: 超过 840 秒未完成".to_string()))
     }
   };
 
