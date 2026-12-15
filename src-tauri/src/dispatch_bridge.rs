@@ -69,6 +69,13 @@ impl DispatchBridgeRuntime {
 
   pub fn stop(&self) {
     self.generation.fetch_add(1, Ordering::SeqCst);
+    // Fire in-flight task cancels so disabling/changing config does not
+    // leave tasks running to the 840s timeout reporting to the old server.
+    if let Ok(mut map) = self.cancels.lock() {
+      for (_, tx) in map.drain() {
+        let _ = tx.send(());
+      }
+    }
     if let Ok(mut tx) = self.stop_tx.lock() {
       if let Some(tx) = tx.take() {
         let _ = tx.send(true);
@@ -105,8 +112,21 @@ impl DispatchBridgeRuntime {
       s.last_error = None;
     });
     let runtime = Arc::clone(self);
+    let runtime_sup = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      run_dispatch_worker(runtime, mgr, app, cfg, gen_id, stop_rx).await;
+      let join = tauri::async_runtime::spawn(async move {
+        run_dispatch_worker(runtime, mgr, app, cfg, gen_id, stop_rx).await;
+      });
+      if let Err(e) = join.await {
+        // Worker panicked: report fault honestly instead of假活 connected.
+        eprintln!("[dispatch] worker panicked gen={gen_id}: {e}");
+        runtime_sup.set_status(gen_id, |s| {
+          s.running = false;
+          s.connected = false;
+          s.state_label = "派活桥接故障（已停止，请重新保存配置）".to_string();
+          s.last_error = Some(format!("worker panic: {e}"));
+        });
+      }
     });
   }
 }
@@ -115,6 +135,12 @@ struct Client {
   http: reqwest::Client,
   base: String,
   token: String,
+}
+
+/// HTTP status carried in the error string prefix so callers can tell
+/// 401 (bad desktop token) apart from transient failures.
+fn is_auth_error(msg: &str) -> bool {
+  msg.contains("派活服务器 401")
 }
 
 impl Client {
@@ -129,7 +155,13 @@ impl Client {
       .await
       .map_err(|e| format!("派活服务器请求失败: {e}"))?;
     let status = resp.status();
-    let value: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let value: Value = resp
+      .json()
+      .await
+      .map_err(|e| format!("派活服务器响应不是有效 JSON（地址可能填错）: {e}"))?;
+    if !value.is_object() {
+      return Err("派活服务器响应结构异常（地址可能填错）".to_string());
+    }
     if !status.is_success() {
       let msg = value
         .get("message")
@@ -147,7 +179,9 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
     .await
     .iter()
     // External API/CLI members are never dispatch targets (command boundary).
-    .filter(|a| !a.is_external)
+    // Whitelist only: non-allowlisted providers must not even be listed
+    // as dispatch targets (cookie-leak fallthrough, see providers.rs).
+    .filter(|a| !a.is_external && ProviderId::parse(&a.provider_id).is_some_and(|p| p.is_dispatch_allowed()))
     .map(|a| {
       json!({
         "provider_id": a.provider_id,
@@ -164,7 +198,7 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
     .iter()
     .map(|(id, name, mode)| json!({ "id": id, "name": name, "mode": mode }))
     .collect();
-  client
+  let resp = client
     .post(
       "/v1/desktop/heartbeat",
       json!({
@@ -174,6 +208,9 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
       }),
     )
     .await?;
+  if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+    return Err("派活服务器心跳响应结构异常（地址可能填错）".to_string());
+  }
   Ok(())
 }
 
@@ -182,7 +219,7 @@ fn classify_error(msg: &str) -> &'static str {
   // out, external member). Everything else may have executed: unknown.
   const PERMANENT: &[&str] = &[
     "未找到", "重新登录", "登录态", "未知 provider", "缺 group_id",
-    "外部成员", "无效", "已被删除", "高危操作确认",
+    "外部成员", "非白名单", "无效", "已被删除", "高危操作确认",
   ];
   if PERMANENT.iter().any(|m| msg.contains(m)) {
     "permanent"
@@ -214,7 +251,14 @@ async fn report_result(
     {
       Ok(_) => return,
       Err(_) if attempt < 2 => tokio::time::sleep(Duration::from_secs(2 << attempt)).await,
-      Err(_) => return,
+      Err(e) => {
+        // Keep a local trace: a lost result otherwise only surfaces as a
+        // lease-expiry rerun with nothing to inspect. Never log token/prompt.
+        eprintln!(
+          "[dispatch] result report failed task={task_id} status={status} epoch={epoch}: {e}"
+        );
+        return;
+      }
     }
   }
 }
@@ -244,6 +288,21 @@ async fn execute_task(
     .unwrap_or_default()
     .to_string();
 
+  if runtime.generation.load(Ordering::SeqCst) != gen_id {
+    // Stale generation (disabled/reconfigured after claim): do not execute.
+    // Report cancelled best-effort so the queue does not wait out the lease.
+    let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+    report_result(
+      &client,
+      &task_id,
+      epoch,
+      "cancelled",
+      None,
+      Some("cancelled: 配置已变更，未执行".to_string()),
+    )
+    .await;
+    return;
+  }
   let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
   if let Ok(mut map) = runtime.cancels.lock() {
     map.insert(task_id.clone(), cancel_tx);
@@ -290,8 +349,10 @@ async fn execute_task(
       let Some(provider_id) = ProviderId::parse(provider_raw) else {
         return Err(format!("未知 provider_id: {provider_raw}"));
       };
-      if provider_id.is_external() {
-        return Err("直调派活拒绝 API/CLI 外部成员目标（安全边界）".to_string());
+      if !provider_id.is_dispatch_allowed() {
+        return Err(format!(
+          "直调派活拒绝非白名单 provider 目标: {provider_raw}（只允许 muse/hark/cue/dot/xiaodou）"
+        ));
       }
       mgr_exec
         .execute_bridge_ai_turn(&app_exec, &provider_id, uuid, &prompt, &[], None, cancel_rx)
@@ -374,12 +435,29 @@ async fn run_dispatch_worker(
           });
         }
         Err(e) => {
+          let auth = is_auth_error(&e);
           runtime.set_status(gen_id, |s| {
             s.connected = false;
-            s.state_label = "连接失败，重试中".to_string();
+            s.state_label = if auth {
+              "桌面派活口令错误（401），请检查设置".to_string()
+            } else {
+              "连接失败，重试中".to_string()
+            };
             s.last_error = Some(e.chars().take(240).collect());
           });
+          if auth {
+            // Bad token will not fix itself: back off hard instead of
+            // hammering the queue every poll interval.
+            tokio::select! {
+              _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+              _ = stop_rx.changed() => {}
+            }
+            continue;
+          }
         }
+      }
+      if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
+        return;
       }
     }
 
@@ -405,6 +483,26 @@ async fn run_dispatch_worker(
       .await
     {
       Ok(value) => {
+        // Config changed / disabled while poll was in flight: drop the
+        // result, never claim or execute from a stale generation.
+        if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
+          return;
+        }
+        if !value.get("cancel_ids").is_some_and(|v| v.is_array())
+          || value.get("task").is_none()
+        {
+          runtime.set_status(gen_id, |s| {
+            s.connected = false;
+            s.state_label = "派活服务器响应结构异常（地址可能填错）".to_string();
+            s.last_error = Some("poll 响应缺 cancel_ids/task 字段".to_string());
+          });
+          backoff = (backoff * 2).min(Duration::from_secs(60));
+          tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = stop_rx.changed() => {}
+          }
+          continue;
+        }
         backoff = poll_interval;
         runtime.set_status(gen_id, |s| {
           s.connected = true;
@@ -435,12 +533,21 @@ async fn run_dispatch_worker(
         }
       }
       Err(e) => {
+        let auth = is_auth_error(&e);
         runtime.set_status(gen_id, |s| {
           s.connected = false;
-          s.state_label = "轮询失败，退避重试".to_string();
+          s.state_label = if auth {
+            "桌面派活口令错误（401），请检查设置".to_string()
+          } else {
+            "轮询失败，退避重试".to_string()
+          };
           s.last_error = Some(e.chars().take(240).collect());
         });
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        backoff = if auth {
+          Duration::from_secs(60)
+        } else {
+          (backoff * 2).min(Duration::from_secs(60))
+        };
       }
     }
     if claimed_task {

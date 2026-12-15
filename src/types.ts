@@ -111,6 +111,7 @@ export interface DispatchBridgeConfig {
   enabled: boolean;
   serverUrl: string;
   tokenSet?: boolean;
+  clearToken?: boolean;
   token: string;
   pollIntervalSecs: number;
 }

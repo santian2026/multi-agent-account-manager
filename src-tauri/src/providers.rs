@@ -67,6 +67,14 @@ impl ProviderId {
     self.0 == "cli"
   }
 
+  /// Providers the direct-dispatch bridge may target. Anything else
+  /// (grok/instinct/custom-*/api/cli) must never run via dispatch: the
+  /// bridge turn path would fall through to the Cue protocol and send
+  /// that account's cookies to a third-party endpoint.
+  pub fn is_dispatch_allowed(&self) -> bool {
+    matches!(self.as_str(), "muse" | "hark" | "cue" | "dot" | "xiaodou")
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub fn is_external(&self) -> bool {
     self.is_api() || self.is_cli()

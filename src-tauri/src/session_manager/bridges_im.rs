@@ -724,8 +724,11 @@ impl SessionManager {
     if reject_external_members {
       let locked = self.inner.lock().await;
       if let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
-        if grp.members.iter().any(|m| m.provider_id.is_external()) {
-          return Err("该群含 API/CLI 外部成员，直调派活拒绝执行（安全边界）".to_string());
+        if grp.members.iter().any(|m| !m.provider_id.is_dispatch_allowed()) {
+          return Err(
+            "该群含非白名单成员（API/CLI 外部成员或 grok/instinct/custom 等），直调派活拒绝执行（安全边界）"
+              .to_string(),
+          );
         }
       }
     }
@@ -983,9 +986,16 @@ impl SessionManager {
     cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
     cfg.token = cfg.token.trim().to_string();
     cfg.poll_interval_secs = cfg.poll_interval_secs.clamp(3, 60);
-    if cfg.token.is_empty() {
+    if cfg.clear_token {
+      // Explicit clear from settings UI: drop stored token and disable
+      // (enabled without token is invalid). Consume the flag.
+      cfg.token.clear();
+      cfg.enabled = false;
+      cfg.clear_token = false;
+    } else if cfg.token.is_empty() {
       // Settings UI never receives the stored token (snapshot masks it);
-      // an empty field means "keep the existing desktop token".
+      // an empty field means "keep the existing desktop token" — including
+      // when saving while disabled, which must not wipe a good token.
       let locked = self.inner.lock().await;
       cfg.token = locked.store.settings.dispatch_bridge.token.clone();
     }

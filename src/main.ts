@@ -482,7 +482,6 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
-  | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";
@@ -1630,7 +1629,6 @@ const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="cu
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
-const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.2-8.5C1 9.1 2.7 5 6.5 5c2.2 0 4 1.2 5.5 3 1.5-1.8 3.3-3 5.5-3C21.3 5 23 9.1 21.2 12.5 19 16.5 12 21 12 21z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
@@ -3463,11 +3461,8 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
                </button>`
             : ""
         }
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
+        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("AI 交流群")}" type="button">
           ${ICON_COMMUNITY}
-        </button>
-        <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
-          ${ICON_SPONSOR}
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
@@ -6310,74 +6305,61 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "community") {
     const info = modal.data;
-    const qqQrSrc = info?.qrDataUrl || "/community-qr.jpg";
-    const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
-    const groupNumber = info?.wechatId || "1134249277";
-    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
-    const qrBody = modal.loading
-      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
-      : `
-        <div class="community-qr-grid">
-          <div class="community-qr-item">
+    const qqQrSrc = info?.qrDataUrl || "";
+    const wechatQrSrc = info?.wechatQrDataUrl || "";
+    const groupNumber = info?.wechatId || "";
+    const telegramUrl = info?.telegramUrl || "";
+    const qrItems = [
+      qqQrSrc
+        ? `<div class="community-qr-item">
             <div class="community-qr-label">${tHtml("QQ 交流群")}</div>
             <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
+          </div>`
+        : "",
+      wechatQrSrc
+        ? `<div class="community-qr-item">
             <div class="community-qr-label">${tHtml("微信交流群")}</div>
             <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-        </div>
-      `;
+          </div>`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("");
+    const qrBody = modal.loading
+      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取交流群信息…")}</span></div>`
+      : qrItems
+        ? `<div class="community-qr-grid">${qrItems}</div>`
+        : `<div class="community-qr-placeholder"><span>${tHtml("暂未配置交流群二维码")}</span></div>`;
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card community-modal-card">
-          <div class="modal-title">${escapeHtml(t(info?.title || "加入「叠号」AI交流群"))}</div>
-          <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
+          <div class="modal-title">${escapeHtml(t(info?.title || "AI 交流群"))}</div>
+          ${info?.subtitle ? `<div class="modal-desc">${escapeHtml(t(info.subtitle))}</div>` : ""}
           <div class="community-qr-stage">${qrBody}</div>
-          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。"))}</div>
-          <div class="community-wechat-row">
+          ${info?.groupTip ? `<div class="community-tip-box">${escapeHtml(t(info.groupTip))}</div>` : ""}
+          ${
+            groupNumber
+              ? `<div class="community-wechat-row">
             <span>${tHtml("QQ 群号：")}<code>${escapeHtml(groupNumber)}</code></span>
             <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
-          </div>
-          <div class="community-wechat-row">
+          </div>`
+              : ""
+          }
+          ${
+            telegramUrl
+              ? `<div class="community-wechat-row">
             <span>${tHtml("Telegram 群组：")}</span>
             <button id="community-open-telegram-btn" class="btn mini-test-btn" data-telegram-url="${escapeHtml(telegramUrl)}" type="button">${tHtml("打开 Telegram 群")}</button>
             <button id="community-copy-telegram-btn" class="btn mini-test-btn" data-copy-telegram="${escapeHtml(telegramUrl)}" type="button">${tHtml("复制链接")}</button>
-          </div>
+          </div>`
+              : ""
+          }
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
             <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/santian2026/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-  if (modal.kind === "sponsor") {
-    return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card sponsor-modal-card">
-          <div class="modal-title">${tHtml("Token 赞助")}</div>
-          <div class="modal-desc">${tHtml("如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕")}</div>
-          <div class="sponsor-qr-grid">
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("微信支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-wechat.jpg" alt="${tHtml("微信支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("支付宝")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-alipay.jpg" alt="${tHtml("支付宝二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("币安支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-binance.png" alt="${tHtml("币安支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-          </div>
-          <div class="community-tip-box">${tHtml("开源免费、纯属自愿，感谢每一份支持！")}</div>
-          <div class="modal-footer">
-            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
       </div>
@@ -7266,13 +7248,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}">
+                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("AI 交流群")}">
                     <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
                     <span>${tHtml("AI 交流群")}</span>
-                  </button>
-                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("微信支付 · 支付宝 · 币安支付")}">
-                    <span class="settings-nav-link-icon">${ICON_SPONSOR}</span>
-                    <span>${tHtml("Token 赞助")}</span>
                   </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
                     <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
@@ -9158,8 +9136,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const quickCmds: Array<{ label: string; tag: string; action: string }> = [
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
-      { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
-      { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
+      { label: t("AI 交流群"), tag: t("社区"), action: "open-community" },
     ];
     for (const qc of quickCmds) {
       if (!q || qc.label.toLowerCase().includes(q)) {
@@ -10198,15 +10175,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_COMMUNITY}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="sponsor-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SPONSOR}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Token 赞助")}</span>
-              <span class="me-cell-sub">${tHtml("微信支付 · 支付宝 · 币安支付")}</span>
+              <span class="me-cell-sub">${tHtml("问题反馈与交流")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -14490,17 +14459,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openCommunityModal(false);
   });
 
-  document.querySelector("#sponsor-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "none") return;
-    void setModal({ kind: "sponsor" });
-  });
-
   document.querySelector("#settings-community-btn")?.addEventListener("click", () => {
     void openCommunityModal(false);
-  });
-
-  document.querySelector("#settings-sponsor-btn")?.addEventListener("click", () => {
-    void setModal({ kind: "sponsor" });
   });
 
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
@@ -21912,8 +21872,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cycleThemeMode();
       } else if (act === "open-community") {
         await openCommunityModal(false);
-      } else if (act === "open-sponsor") {
-        await setModal({ kind: "sponsor" });
       } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
         const extCtx = buildDesktopExtensionContext(snapshot);
         for (const ext of getDesktopExtensions()) {
@@ -22935,6 +22893,7 @@ function renderImChannelsSettingsCard(
       ${m.dispatchMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.dispatchMessage)}</div>` : ""}
       <div class="bridge-actions-row">
         <button id="modal-dispatch-save-btn" class="btn mini-test-btn primary" type="button" ${dispatchSaving ? "disabled" : ""}>${m.dispatchSaving ? t("保存中...") : t("保存直调派活")}</button>
+        ${dispatchCfg.tokenSet ? `<button id="modal-dispatch-clear-token-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("清除桌面口令")}</button>` : ""}
       </div>
     </div>
   `;
@@ -23057,6 +23016,39 @@ function bindImChannelEvents(): void {
     document.querySelector(sel)?.addEventListener("input", stashDispatchDraft);
     document.querySelector(sel)?.addEventListener("change", stashDispatchDraft);
   }
+  document.querySelector("#modal-dispatch-clear-token-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
+    const cur = modal;
+    const cfg = readDispatchDraft();
+    if (!cfg) return;
+    // Explicit clear: backend drops stored token and disables dispatch.
+    cfg.clearToken = true;
+    cfg.token = "";
+    cfg.enabled = false;
+    cur.dispatchDraft = cfg;
+    cur.dispatchSaving = true;
+    cur.dispatchMessage = null;
+    cur.error = undefined;
+    render();
+    void invoke<DispatchSaveResponse>("save_dispatch_config", { config: cfg })
+      .then((res) => {
+        snapshot = res.snapshot;
+        if (modal === cur) {
+          cur.dispatchStatus = res.status;
+          cur.dispatchDraft = res.snapshot.settings.dispatchBridge ?? cfg;
+          cur.dispatchMessage = t("已清除桌面派活口令并停用直调派活");
+        }
+      })
+      .catch((err) => {
+        if (modal === cur) cur.error = String(err);
+      })
+      .finally(() => {
+        if (modal === cur) {
+          cur.dispatchSaving = false;
+          render();
+        }
+      });
+  });
   document.querySelector("#modal-dispatch-save-btn")?.addEventListener("click", () => {
     if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
     const cur = modal;

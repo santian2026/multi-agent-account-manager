@@ -374,6 +374,10 @@ pub struct DispatchBridgeConfig {
   // so the secret never reaches the frontend; UI uses this for placeholder.
   #[serde(default)]
   pub token_set: bool,
+  // UI-only intent: clear the stored desktop token on save. Backend
+  // consumes it and persists false; never stored as true.
+  #[serde(default)]
+  pub clear_token: bool,
   #[serde(default = "default_dispatch_poll_secs")]
   pub poll_interval_secs: u16,
 }
@@ -389,6 +393,7 @@ impl Default for DispatchBridgeConfig {
       server_url: String::new(),
       token: String::new(),
       token_set: false,
+      clear_token: false,
       poll_interval_secs: default_dispatch_poll_secs(),
     }
   }
