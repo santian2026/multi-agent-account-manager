@@ -788,6 +788,8 @@ fi"#;
   let msg = "更新已就绪，正在重启应用...";
   emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
 
+  #[cfg(desktop)]
+  crate::dispatch_bridge::mark_pending_exit_reason("update");
   let app_clone = app.clone();
   tauri::async_runtime::spawn(async move {
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -832,6 +834,8 @@ async fn install_windows_update(
   let msg = "已启动安装程序，正在退出并完成替换...";
   emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
 
+  #[cfg(desktop)]
+  crate::dispatch_bridge::mark_pending_exit_reason("update");
   let app_clone = app.clone();
   tauri::async_runtime::spawn(async move {
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;

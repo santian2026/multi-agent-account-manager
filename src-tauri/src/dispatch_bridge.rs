@@ -1037,11 +1037,14 @@ async fn execute_task(
   let exec_started = std::time::Instant::now();
 
   let prompt_for_report = prompt.clone();
+  // Compute before the move closure captures: `kind` itself must stay
+  // usable after the spawn for the residual_possible decision below.
+  let is_group = kind == "group";
   let mgr_exec = Arc::clone(&mgr);
   let app_exec = app.clone();
   let task_exec = task.clone();
   let mut join = tauri::async_runtime::spawn(async move {
-    if kind == "group" {
+    if is_group {
       let group_id = task_exec
         .get("group_id")
         .and_then(|v| v.as_str())
@@ -1140,7 +1143,7 @@ async fn execute_task(
     .1
     .as_deref()
     .is_some_and(|t| t.starts_with("[超时返回"));
-  let residual_possible = if kind == "group" {
+  let residual_possible = if is_group {
     // Group cancel only stops our wait; member turns / commander rounds
     // already dispatched may keep running on the accounts.
     outcome.0 == "cancelled" || elapsed_secs >= 770 || partial

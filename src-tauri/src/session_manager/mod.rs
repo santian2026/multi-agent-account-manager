@@ -891,6 +891,8 @@ pub struct SessionManager {
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
+  #[cfg(desktop)]
+  autostart_intent: AtomicBool,
   auto_approve: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
@@ -969,6 +971,8 @@ impl SessionManager {
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
+    #[cfg(desktop)]
+    let initial_autostart = loaded.store.settings.autostart_enabled;
     let initial_auto_approve = loaded.store.settings.auto_approve;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
@@ -1000,6 +1004,8 @@ impl SessionManager {
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
+      #[cfg(desktop)]
+      autostart_intent: AtomicBool::new(initial_autostart),
       auto_approve: AtomicBool::new(initial_auto_approve),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
