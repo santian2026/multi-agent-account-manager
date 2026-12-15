@@ -2424,12 +2424,17 @@ fn push_validated_imported_cookie(
     .filter(|d| !d.is_empty())
     .unwrap_or_else(|| default_clean.clone());
   let check_host = domain.trim_start_matches('.');
+  let parent_of_default = default_clean
+    .split_once('.')
+    .is_some_and(|(_, parent)| check_host == parent);
   if check_host.is_empty()
     || (!crate::providers::host_matches(check_host, &default_clean)
-      && !allowed_hosts
-        .iter()
-        .any(|allowed| crate::providers::host_matches(check_host, allowed)))
+      && !parent_of_default
+      && !allowed_hosts.iter().any(|allowed| {
+        allowed == "*" || crate::providers::host_matches(check_host, allowed)
+      }))
   {
+    eprintln!("[cookie-import] dropped cookie domain mismatch name_present={}", !name.is_empty());
     return;
   }
 
@@ -3807,9 +3812,10 @@ where
             }
             let req_text = String::from_utf8_lossy(&buf[..n]);
             let Some((is_preflight, payload)) = parse_hark_callback_request(&req_text) else {
+              eprintln!("[hark-login] callback parse failed bytes={}", n);
               let _ = socket
                 .write_all(
-                  b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                  b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
               return;
@@ -3817,17 +3823,17 @@ where
             if is_preflight {
               let _ = socket
                 .write_all(
-                  b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n",
+                  b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n",
                 )
                 .await;
               return;
             }
             #[cfg(target_os = "android")]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666;margin-bottom:20px\">正在自动返回「叠号」…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">点击返回「叠号」</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>已收到 Hark 授权回调</h3><p style=\"color:#666;margin-bottom:20px\">请回「叠号」确认登录结果…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">点击返回「叠号」</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
             #[cfg(not(target_os = "android"))]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666\">正在返回「叠号」，您可以关闭此页面。</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>已收到 Hark 授权回调</h3><p style=\"color:#666\">请回「叠号」确认登录结果，您可以关闭此页面。</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
             let resp = format!(
-              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
               body_html.len(),
               body_html
             );

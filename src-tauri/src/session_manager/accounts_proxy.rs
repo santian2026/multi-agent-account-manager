@@ -1923,6 +1923,12 @@ impl SessionManager {
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
+    if provider_id.is_cue() {
+      self.clear_pending_cue_login(&uuid);
+    }
+    if provider_id.is_dot() {
+      self.cancel_pending_dot_oauth_for_uuid(&uuid);
+    }
 
     #[cfg(desktop)]
     {
@@ -1970,10 +1976,19 @@ impl SessionManager {
       }
 
       if was_active || was_warm {
-        let _ = self.reload_account(app, raw_provider, raw_uuid).await?;
+        // 原地导航刷新：销毁重建 WebView 可能在 Cookie 落盘前关闭导致登录态丢失。
+        let existing_wv = {
+          let locked = self.inner.lock().await;
+          locked.warm_pool.get(&key).and_then(|entry| app.get_webview(&entry.webview_label))
+        };
+        let navigated = existing_wv.as_ref().is_some_and(|wv| wv.navigate(url.clone()).is_ok());
+        if !navigated {
+          tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+          let _ = self.reload_account(app, raw_provider, raw_uuid).await?;
+        }
         let snap = {
           let mut locked = self.inner.lock().await;
-          locked.notice = Some("已通过 Cookie 更新账号登录态并刷新页面".to_string());
+          locked.notice = Some("Cookie 已写入并刷新页面，正在确认登录态".to_string());
           Self::snapshot_from_locked(&locked)
         };
         self.emit_snapshot(app, &snap);
@@ -1988,7 +2003,7 @@ impl SessionManager {
 
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可加载".to_string());
+        locked.notice = Some("Cookie 已写入，点击账号加载后确认登录态".to_string());
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);

@@ -518,6 +518,7 @@ struct PendingHarkLogin {
 #[derive(Default)]
 struct PendingHarkLoginState {
   nonces: HashMap<String, PendingHarkLogin>,
+  last_trigger: HashMap<String, std::time::Instant>,
   #[cfg(mobile)]
   last_browser_open: Option<(String, u64)>,
 }
@@ -529,7 +530,14 @@ impl PendingHarkLoginState {
     started: crate::protocol_hark::HarkSocialOAuthStart,
   ) -> (String, String) {
     let now = std::time::Instant::now();
-    self.nonces.retain(|_, pending| pending.uuid != uuid && pending.expires_at > now);
+    self.nonces.retain(|_, pending| pending.expires_at > now);
+    // 同账号多次触发不互杀旧 nonce（旧授权标签页仍可完成），每账号上限 4，超限淘汰最早过期者。
+    loop {
+      let same: Vec<String> = self.nonces.iter().filter(|(_, p)| p.uuid == uuid).map(|(k, _)| k.clone()).collect();
+      if same.len() < 4 { break; }
+      let oldest = same.iter().min_by_key(|k| self.nonces[*k].expires_at).cloned();
+      match oldest { Some(k) => { self.nonces.remove(&k); } None => break }
+    }
     self.nonces.insert(
       started.pkce.nonce.clone(),
       PendingHarkLogin {
@@ -548,7 +556,8 @@ impl PendingHarkLoginState {
   fn browser_url(&self, uuid: &str) -> Option<String> {
     let now = std::time::Instant::now();
     self.nonces.values()
-      .find(|pending| pending.uuid == uuid && pending.expires_at > now)
+      .filter(|pending| pending.uuid == uuid && pending.expires_at > now)
+      .max_by_key(|pending| pending.expires_at)
       .map(|pending| pending.browser_url.clone())
   }
 }

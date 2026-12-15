@@ -399,8 +399,18 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
-    } else {
+    } else if key.provider_id.is_cue() {
       self.refresh_cue_account_status(app, &key.uuid).await
+    } else {
+      eprintln!("[login] lightweight refresh unsupported provider={}", key.provider_id.as_str());
+      let mut locked = self.inner.lock().await;
+      if emit_notice {
+        locked.notice = Some("该服务不支持协议刷新登录态，请打开账号页面确认或重新导入 Cookie".to_string());
+      }
+      let snap = Self::snapshot_from_locked(&locked);
+      drop(locked);
+      self.emit_snapshot(app, &snap);
+      Ok(snap)
     }
   }
 

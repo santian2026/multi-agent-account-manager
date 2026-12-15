@@ -1896,7 +1896,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'app.hark.com' || host.endsWith('.hark.com') ||
       host === 'cue.im' || host.endsWith('.cue.im') ||
       host === 'manus.im' || host.endsWith('.manus.im') ||
-      host === 'doubao.com' || host.endsWith('.doubao.com');
+      host === 'doubao.com' || host.endsWith('.doubao.com') ||
+      host === 'chatgpt.com' || host.endsWith('.chatgpt.com') ||
+      host === 'grok.com' || host.endsWith('.grok.com') ||
+      host === 'x.com' || host.endsWith('.x.com') ||
+      host === 'instinct.com' || host.endsWith('.instinct.com');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
       host === 'meta.com' || host.endsWith('.meta.com') ||

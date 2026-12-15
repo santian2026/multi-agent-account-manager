@@ -226,16 +226,24 @@ impl SessionManager {
   #[cfg(any(desktop, target_os = "android"))]
   pub(super) async fn handle_cue_desktop_callback(self: &Arc<Self>, app: &AppHandle, callback_url: &str) {
     let Ok(url) = Url::parse(callback_url.trim()) else {
+      eprintln!("[cue-login] callback url parse failed");
+      self.notice_hark_callback_issue(app, "Cue 授权回调地址无效，请重新登录".to_string()).await;
       return;
     };
     if !matches!(url.scheme(), "cue" | "cuedev") {
+      eprintln!("[cue-login] callback scheme mismatch");
+      self.notice_hark_callback_issue(app, "Cue 授权回调类型不匹配，请重新登录".to_string()).await;
       return;
     }
     let Some((_, nonce)) = url.query_pairs().find(|(key, _)| key == "nonce") else {
+      eprintln!("[cue-login] callback without nonce");
+      self.notice_hark_callback_issue(app, "Cue 授权回调缺少校验参数（可能重复点击或授权页过期），请重新点一次登录".to_string()).await;
       return;
     };
     let pending = self.cue_login_state.lock().unwrap().nonces.remove(nonce.as_ref());
     let Some(pending) = pending else {
+      eprintln!("[cue-login] callback nonce unmatched");
+      self.notice_hark_callback_issue(app, "Cue 授权已收到但与本次登录不匹配（可能重复点击或授权页过期），请重新点一次登录".to_string()).await;
       return;
     };
 
@@ -302,11 +310,34 @@ impl SessionManager {
     app: &AppHandle,
     payload: platform::HarkOAuthCallbackPayload,
   ) {
-    let Some(nonce) = payload.nonce.as_deref() else {
+    let has_code = payload.code.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
+    let has_cookie = payload.cookie.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
+    let has_error = payload.error.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
+    if !has_code && !has_cookie && !has_error {
+      eprintln!("[hark-login] callback without code/cookie/error nonce_present={}", payload.nonce.is_some());
+      self.notice_hark_callback_issue(app, "Hark 授权回调缺少有效内容，请重新登录".to_string()).await;
       return;
+    }
+    // nonce 命中才消费；未命中不消费任何 pending 并明确提示（旧版静默丢弃）。
+    // nonce 缺失但有 code/cookie 且只有一个未过期 pending 时认领（对齐 iOS 兜底），
+    // 用该 pending 自己的 verifier redeem，绝不拿新 verifier 换旧 code。
+    let entry = {
+      let mut state = self.hark_login_state.lock().unwrap();
+      let now = std::time::Instant::now();
+      state.nonces.retain(|_, pending| pending.expires_at > now);
+      match payload.nonce.as_deref() {
+        Some(nonce) => state.nonces.remove(nonce),
+        None => {
+          if state.nonces.len() == 1 {
+            let key = state.nonces.keys().next().cloned().unwrap();
+            state.nonces.remove(&key)
+          } else { None }
+        }
+      }
     };
-    let entry = self.hark_login_state.lock().unwrap().nonces.remove(nonce);
     let Some(PendingHarkLogin { uuid, verifier, region, expires_at, .. }) = entry else {
+      eprintln!("[hark-login] callback nonce unmatched nonce_present={} has_code={} has_cookie={}", payload.nonce.is_some(), has_code, has_cookie);
+      self.notice_hark_callback_issue(app, "Hark 授权已收到但与本次登录不匹配（可能重复点击或授权页过期），请重新点一次登录".to_string()).await;
       return;
     };
     if expires_at <= std::time::Instant::now() {
@@ -439,7 +470,21 @@ impl SessionManager {
       self
         .finish_hark_oauth_error(app, &uuid, format!("Hark 授权失败: {err}"))
         .await;
+    } else {
+      eprintln!("[hark-login] callback fell through without code/cookie/error");
+      self.finish_hark_oauth_error(app, &uuid, "Hark 授权回调内容不完整，请重新登录".to_string()).await;
     }
+  }
+
+  pub(super) async fn notice_hark_callback_issue(&self, app: &AppHandle, msg: String) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(msg);
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    #[cfg(desktop)]
+    platform::focus_main_window(app);
   }
 
   pub(super) async fn finish_hark_oauth_error(&self, app: &AppHandle, uuid: &str, msg: String) {
@@ -465,6 +510,15 @@ impl SessionManager {
     uuid: &str,
     oauth_url: &str,
   ) {
+    {
+      let mut state = self.hark_login_state.lock().unwrap();
+      let now = std::time::Instant::now();
+      if state.last_trigger.get(uuid).is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_millis(2500)) {
+        eprintln!("[hark-login] trigger debounced");
+        return;
+      }
+      state.last_trigger.insert(uuid.to_string(), now);
+    }
     let provider = url::Url::parse(oauth_url)
       .ok()
       .and_then(|u| {
@@ -629,7 +683,9 @@ impl SessionManager {
         .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
         .await;
     } else {
+      eprintln!("[login] google oauth no auto-callback provider={}", key.provider_id.as_str());
       self.open_account_login_in_browser(app, &key, view_instance_id).await;
+      self.notice_hark_callback_issue(app, "该服务 Google 登录不支持自动回流：请在系统浏览器登录后导出 Cookie，再回叠号导入 Cookie".to_string()).await;
     }
   }
 
@@ -657,6 +713,7 @@ impl SessionManager {
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
       if !matches {
+        eprintln!("[muse-login] google oauth active slot mismatch");
         return;
       }
     }
