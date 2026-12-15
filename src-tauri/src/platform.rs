@@ -2098,7 +2098,7 @@ pub async fn write_macos_cookies_to_store(
       let cookie_store = unsafe { store.httpCookieStore() };
 
       let mut ns_cookies = Vec::with_capacity(specs_owned.len());
-      let mut replace_conflicts = Vec::new();
+      let mut _replace_conflicts = Vec::new();
       for spec in &specs_owned {
         let name = NSString::from_str(&spec.name);
         let value = NSString::from_str(&spec.value);
@@ -2114,7 +2114,7 @@ pub async fn write_macos_cookies_to_store(
             && candidate.domain.eq_ignore_ascii_case(&opposite_domain)
             && candidate.path == spec.path
         }) {
-          replace_conflicts.push((spec.name.clone(), opposite_domain, spec.path.clone()));
+          _replace_conflicts.push((spec.name.clone(), opposite_domain, spec.path.clone()));
         }
 
         let props: objc2::rc::Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
@@ -2401,8 +2401,8 @@ fn push_validated_imported_cookie(
   domain_cookie: Option<bool>,
   raw_path: Option<&str>,
   mut secure: bool,
-  http_only: bool,
-  same_site: Option<String>,
+  mut http_only: bool,
+  mut same_site: Option<String>,
   max_age_secs: Option<i64>,
 ) {
   let name = raw_name.trim();
@@ -2469,6 +2469,11 @@ fn push_validated_imported_cookie(
     };
     if name.starts_with("__Secure-") {
       secure = true;
+      // 真实 __Secure- 会话 Cookie 均为 HttpOnly；Netscape 导出常丢 #HttpOnly_ 前缀，补回防页面脚本覆盖。
+      http_only = true;
+      if same_site.is_none() {
+        same_site = Some("lax".to_string());
+      }
     }
   }
 
@@ -2989,6 +2994,7 @@ pub fn imported_cookie_to_tauri(
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
   specs: &[ImportedCookieSpec],
+  entry_url: &str,
 ) -> Result<(), String> {
   use std::collections::HashSet;
   use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -2998,22 +3004,8 @@ pub async fn write_windows_cookie_specs(
   use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
   use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 
-  let replace_conflicts: HashSet<(String, String, String)> = specs
-    .iter()
-    .filter_map(|spec| {
-      let domain = spec.domain.to_ascii_lowercase();
-      let opposite = domain
-        .strip_prefix('.')
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!(".{domain}"));
-      let has_opposite = specs.iter().any(|other| {
-        other.name == spec.name
-          && other.domain.eq_ignore_ascii_case(&opposite)
-          && other.path == spec.path
-      });
-      (!has_opposite).then(|| (spec.name.clone(), opposite, spec.path.clone()))
-    })
-    .collect();
+  // 导入前清掉全部同名旧 Cookie（任意 domain 变体/path）：旧值残留会与新值同名重复发送，服务端可能读到旧值。
+  let replace_names: HashSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
 
   let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
   let pending_specs = specs.to_vec();
@@ -3058,7 +3050,7 @@ pub async fn write_windows_cookie_specs(
           Ok(())
         };
 
-        if replace_conflicts.is_empty() {
+        if replace_names.is_empty() {
           apply_all(&manager, pending_specs)?;
           let _ = sender.send(Ok(()));
           return Ok::<(), windows::core::Error>(());
@@ -3079,11 +3071,7 @@ pub async fn write_windows_cookie_specs(
                   let mut raw = PWSTR::null();
                   old.Name(&mut raw)?;
                   let name = take_pwstr(raw);
-                  old.Domain(&mut raw)?;
-                  let domain = take_pwstr(raw).to_ascii_lowercase();
-                  old.Path(&mut raw)?;
-                  let path = take_pwstr(raw);
-                  if replace_conflicts.contains(&(name, domain, path)) {
+                  if replace_names.contains(&name) {
                     let _ = mgr_cb.DeleteCookie(&old);
                   }
                 }
@@ -3105,7 +3093,7 @@ pub async fn write_windows_cookie_specs(
     .map_err(|_| "写入账号 Cookie 超时".to_string())?
     .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
 
-  let written = read_windows_cookie_specs(webview, Vec::new()).await?;
+  let written = read_windows_cookie_specs_for_uri(webview, Vec::new(), Some(entry_url)).await?;
   let written_by_scope: std::collections::HashMap<_, _> = written
     .iter()
     .map(|cookie| {
@@ -3134,7 +3122,7 @@ pub async fn write_windows_cookie_specs(
             .is_some_and(|same_site| cookie.same_site.as_ref() != Some(same_site))
       })
   }) {
-    return Err("部分 Cookie 未写入 Windows 隔离资料".to_string());
+    return Err("部分 Cookie 未写入或对入口地址不发送（domain 作用域不匹配），请重新导出导入".to_string());
   }
   Ok(())
 }
@@ -3144,21 +3132,32 @@ pub async fn read_windows_cookie_specs(
   webview: &tauri::Webview,
   allowed_hosts: Vec<String>,
 ) -> Result<Vec<ImportedCookieSpec>, String> {
+  read_windows_cookie_specs_for_uri(webview, allowed_hosts, None).await
+}
+
+#[cfg(windows)]
+pub async fn read_windows_cookie_specs_for_uri(
+  webview: &tauri::Webview,
+  allowed_hosts: Vec<String>,
+  uri: Option<&str>,
+) -> Result<Vec<ImportedCookieSpec>, String> {
   use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
   };
   use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
-  use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
+  use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 
+  let uri_owned: Option<String> = uri.map(ToString::to_string);
   let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
   webview
     .with_webview(move |view| unsafe {
       let result = (|| {
         let manager = view.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?.CookieManager()?;
         let completed = sender.clone();
+        let uri_hstring = uri_owned.as_ref().map(|u| HSTRING::from(u.as_str()));
         manager.GetCookies(
-          PCWSTR::null(),
+          uri_hstring.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())),
           &GetCookiesCompletedHandler::create(Box::new(move |status, cookies| {
             let result = (|| {
               status?;
@@ -4984,6 +4983,23 @@ mod tests {
       assert_eq!(tauri_ck.name(), "__Host-sess");
       assert_eq!(tauri_ck.value(), "tok1");
     }
+  }
+
+  #[test]
+  fn parse_imported_cookies_secure_prefix_forces_http_only_and_lax() {
+    let allowed = vec!["app.hark.com".to_string(), "hark.com".to_string()];
+    let now = 1_700_000_000i64;
+    // Netscape 导出无 #HttpOnly_ 前缀、secure 列 FALSE：__Secure- 仍须补 Secure+HttpOnly+Lax，domain 保留 .hark.com
+    let netscape = format!(
+      ".hark.com\tTRUE\t/\tFALSE\t{}\t__Secure-hark.session_token\ttok\n",
+      now + 3600
+    );
+    let parsed = parse_imported_cookies(&netscape, "app.hark.com", &allowed, now).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].domain, ".hark.com");
+    assert!(parsed[0].secure);
+    assert!(parsed[0].http_only);
+    assert_eq!(parsed[0].same_site.as_deref(), Some("lax"));
   }
 
   #[test]
