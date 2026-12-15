@@ -773,6 +773,10 @@ enum AckOutcome {
   /// Ack definitively rejected (409/401/403/task_not_found): drop without
   /// executing and without reporting cancelled.
   Drop(String),
+  /// Ack rejected because the task was cancelled server-side
+  /// (409 cancel_requested): drop without executing and report cancelled
+  /// so the task reaches a terminal state now instead of at lease expiry.
+  DropCancelled(String),
   /// Ack outcome unknown (timeout/network after retries): the ack may
   /// have landed. Drop without executing, but queue an explicit release
   /// on the next poll; an acked-but-dropped task otherwise locks its
@@ -809,6 +813,9 @@ async fn ack_task(client: &Client, task_id: &str, epoch: u64) -> AckOutcome {
         // task is gone / wrong queue: never execute.
         Some(404) if e.contains("[route_not_found]") => return AckOutcome::Legacy,
         Some(404) => return AckOutcome::Drop(e),
+        Some(409) if e.contains("[cancel_requested]") => {
+          return AckOutcome::DropCancelled(e)
+        }
         // Explicit rejection (stale epoch / already claimed / bad token):
         // retrying cannot succeed, drop now.
         Some(401) | Some(403) | Some(409) | Some(410) => return AckOutcome::Drop(e),
@@ -907,6 +914,42 @@ async fn execute_task(
           eprintln!(
             "[dispatch] task={task_id} epoch={epoch} dropped: ack outcome unknown ({e}); release queued for next poll"
           );
+          return;
+        }
+        AckWait::Outcome(AckOutcome::DropCancelled(e)) => {
+          let _ = runtime.take_cancel(&cancel_key);
+          if runtime.generation.load(Ordering::SeqCst) != gen_id {
+            // Stale generation: release for requeue; the server turns a
+            // cancel-requested release into cancelled without quarantine.
+            if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
+              pending.push((task_id.clone(), epoch));
+            }
+            eprintln!(
+              "[dispatch] task={task_id} epoch={epoch} ack rejected cancelled ({e}), stale generation; release queued"
+            );
+            return;
+          }
+          // Server refused the ack because the task was cancelled:
+          // never executed, report cancelled (epoch-fenced) for a
+          // prompt terminal state.
+          eprintln!(
+            "[dispatch] task={task_id} epoch={epoch} ack rejected cancelled ({e}); not executing"
+          );
+          report_result(
+            &client,
+            log_dir.as_deref(),
+            &task_id,
+            epoch,
+            "cancelled",
+            None,
+            Some("cancelled".to_string()),
+            false,
+            Some(&prompt),
+          )
+          .await;
+          runtime.set_status(gen_id, |s| {
+            s.handled_count = s.handled_count.saturating_add(1);
+          });
           return;
         }
         AckWait::Cancelled => {
@@ -1245,15 +1288,19 @@ async fn run_dispatch_worker(
           .collect()
       })
       .unwrap_or_default();
-    let ack_release_ids: Vec<Value> = runtime
+    // Snapshot exactly what this poll sends: confirmation clearing below
+    // matches (id, epoch) pairs from this snapshot, so a newer-epoch
+    // pending release for the same id queued while the poll was in
+    // flight is never cleared by an older epoch's confirmation.
+    let sent_ack_releases: Vec<(String, u64)> = runtime
       .pending_ack_releases
       .lock()
-      .map(|v| {
-        v.iter()
-          .map(|(id, epoch)| json!({ "id": id, "epoch": epoch, "instance_id": boot_id() }))
-          .collect()
-      })
+      .map(|v| v.clone())
       .unwrap_or_default();
+    let ack_release_ids: Vec<Value> = sent_ack_releases
+      .iter()
+      .map(|(id, epoch)| json!({ "id": id, "epoch": epoch, "instance_id": boot_id() }))
+      .collect();
     let mut claimed_task = false;
     match client
       .post(
@@ -1299,7 +1346,14 @@ async fn run_dispatch_worker(
           let done: std::collections::HashSet<&str> =
             released.iter().filter_map(|v| v.as_str()).collect();
           if let Ok(mut pending) = runtime.pending_ack_releases.lock() {
-            pending.retain(|(id, _)| !done.contains(id.as_str()));
+            // Epoch-precise: only the (id, epoch) pairs this poll sent
+            // and the Worker confirmed are cleared.
+            pending.retain(|(id, epoch)| {
+              !(done.contains(id.as_str())
+                && sent_ack_releases
+                  .iter()
+                  .any(|(sent_id, sent_epoch)| sent_id == id && sent_epoch == epoch))
+            });
           }
         }
         if let Some(cancel_ids) = value.get("cancel_ids").and_then(|v| v.as_array()) {

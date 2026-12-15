@@ -3027,6 +3027,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
 #[cfg(desktop)]
 fn migrate_legacy_app_data(app_data_dir: &std::path::Path) -> Result<(), String> {
   let marker = app_data_dir.join(storage::PORTABLE_MIGRATION_FAILED_MARKER);
+  let incomplete = app_data_dir.join(storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
   let clear_marker = |marker: &std::path::Path| {
     if marker.try_exists().unwrap_or(false) {
       if let Err(err) = std::fs::remove_file(marker) {
@@ -3037,22 +3038,44 @@ fn migrate_legacy_app_data(app_data_dir: &std::path::Path) -> Result<(), String>
       }
     }
   };
-  if storage::has_account_store_data(app_data_dir) {
+  let legacy = legacy_app_data_dir();
+  let same_dir = legacy.as_ref().is_some_and(|legacy| {
+    legacy == app_data_dir
+      || matches!(
+        (
+          std::fs::canonicalize(legacy),
+          std::fs::canonicalize(app_data_dir)
+        ),
+        (Ok(a), Ok(b)) if a == b
+      )
+  });
+  // A surviving incomplete marker means a previous landing was cut short
+  // and the portable dir may hold a partial account group. A partial
+  // sentinel set must not seal the legacy data out: remove exactly the
+  // listed group files and fall through to a fresh migration. If legacy
+  // is gone (or is this same dir) the partial set is the only copy left,
+  // so keep it and just clear the marker. Cleanup failure aborts startup
+  // rather than opening a partial store while legacy is still intact.
+  if incomplete.try_exists().unwrap_or(true) {
+    let legacy_intact = !same_dir
+      && legacy
+        .as_ref()
+        .is_some_and(|legacy| storage::has_account_store_data(legacy));
+    if legacy_intact {
+      cleanup_incomplete_migration(app_data_dir, &incomplete)?;
+    } else {
+      clear_marker(&incomplete);
+      clear_marker(&marker);
+      return Ok(());
+    }
+  } else if storage::has_account_store_data(app_data_dir) {
     clear_marker(&marker);
     return Ok(());
   }
-  let Some(legacy) = legacy_app_data_dir() else {
+  let Some(legacy) = legacy else {
     clear_marker(&marker);
     return Ok(());
   };
-  let same_dir = legacy == app_data_dir
-    || matches!(
-      (
-        std::fs::canonicalize(&legacy),
-        std::fs::canonicalize(app_data_dir)
-      ),
-      (Ok(a), Ok(b)) if a == b
-    );
   if same_dir || !storage::has_account_store_data(&legacy) {
     clear_marker(&marker);
     return Ok(());
@@ -3091,6 +3114,7 @@ fn should_skip_legacy_entry(name: &std::ffi::OsStr) -> bool {
     return false;
   };
   name == storage::PORTABLE_MIGRATION_FAILED_MARKER
+    || name == storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER
     || name == "cue-callback-port"
     || name == "accounts.db-shm"
     || name.starts_with(".migrate-staging-")
@@ -3117,6 +3141,93 @@ fn is_account_group_file(rel: &std::path::Path) -> bool {
         | "accounts.db-journal"
     )
   )
+}
+
+/// Account-group file names allowed in the incomplete marker. Anything
+/// else in the marker means it was not written by us (or is corrupt):
+/// cleanup refuses rather than deleting unlisted files.
+#[cfg(desktop)]
+const ACCOUNT_GROUP_FILE_NAMES: [&str; 5] = [
+  "accounts.db",
+  "accounts.json",
+  "accounts.json.bak",
+  "accounts.db-wal",
+  "accounts.db-journal",
+];
+
+/// Write the incomplete marker (account-group files about to land, one
+/// `name<TAB>size` per line) and fsync it before anything lands, so a
+/// power loss mid-landing leaves evidence of exactly which files may be
+/// partial. create_new: a pre-existing marker means an earlier landing
+/// was never cleaned up, and landing over it could mix two partial sets.
+#[cfg(desktop)]
+fn write_incomplete_marker(
+  app_data_dir: &std::path::Path,
+  manifest: &std::collections::BTreeMap<std::path::PathBuf, u64>,
+) -> Result<std::path::PathBuf, String> {
+  use std::io::Write;
+  let marker = app_data_dir.join(storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
+  let mut body = String::new();
+  for (rel, size) in manifest {
+    if is_account_group_file(rel) {
+      body.push_str(&format!("{}\t{size}\n", rel.display()));
+    }
+  }
+  let mut file = std::fs::OpenOptions::new()
+    .write(true)
+    .create_new(true)
+    .open(&marker)
+    .map_err(|err| format!("写入迁移未完成标记 {} 失败：{err}", marker.display()))?;
+  file
+    .write_all(body.as_bytes())
+    .and_then(|()| file.sync_all())
+    .map_err(|err| format!("写入迁移未完成标记 {} 失败：{err}", marker.display()))?;
+  Ok(marker)
+}
+
+/// Remove the partial account group listed in the incomplete marker,
+/// then the marker itself, so migration can retry from intact legacy.
+/// Only allowlisted top-level names are ever removed.
+#[cfg(desktop)]
+fn cleanup_incomplete_migration(
+  app_data_dir: &std::path::Path,
+  incomplete: &std::path::Path,
+) -> Result<(), String> {
+  let body = std::fs::read_to_string(incomplete).map_err(|err| {
+    format!(
+      "读取迁移未完成标记 {} 失败，已停止启动以免打开半套账号数据（旧数据仍完整）：{err}",
+      incomplete.display()
+    )
+  })?;
+  for line in body.lines() {
+    let name = line.split('\t').next().unwrap_or_default();
+    if name.is_empty() {
+      continue;
+    }
+    if !ACCOUNT_GROUP_FILE_NAMES.contains(&name) {
+      return Err(format!(
+        "迁移未完成标记 {} 内容异常（{name}），已停止启动以免误删文件（旧数据仍完整）",
+        incomplete.display()
+      ));
+    }
+    match std::fs::remove_file(app_data_dir.join(name)) {
+      Ok(()) => {}
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+      Err(err) => {
+        return Err(format!(
+          "清理半套迁移文件 {name} 失败，已停止启动以免打开半套账号数据（旧数据仍完整）：{err}"
+        ));
+      }
+    }
+  }
+  std::fs::remove_file(incomplete).map_err(|err| {
+    format!(
+      "清除迁移未完成标记 {} 失败，已停止启动（旧数据仍完整）：{err}",
+      incomplete.display()
+    )
+  })?;
+  eprintln!("[portable] cleaned partial migration landing; retrying from legacy");
+  Ok(())
 }
 
 #[cfg(desktop)]
@@ -3275,6 +3386,10 @@ fn land_migration_staging(
     eprintln!("[portable] portable data appeared during migration; skipping landing");
     return Ok(());
   }
+  // Incomplete marker first (fsynced): if landing is cut short, the next
+  // launch recognises the partial account group and retries from legacy
+  // instead of treating a lone sentinel as a complete store.
+  let incomplete = write_incomplete_marker(app_data_dir, manifest)?;
   let mut landed_account: Vec<std::path::PathBuf> = Vec::new();
   let result = (|| -> Result<(), String> {
     for account_pass in [false, true] {
@@ -3317,10 +3432,30 @@ fn land_migration_staging(
     Ok(())
   })();
   if let Err(err) = result {
+    // Roll the account group back; the incomplete marker is cleared only
+    // if every landed group file is actually gone. If rollback itself
+    // fails, the marker stays so the next launch cleans up and retries.
+    let mut rolled_back = true;
     for path in &landed_account {
-      let _ = std::fs::remove_file(path);
+      match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(remove_err) if remove_err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => rolled_back = false,
+      }
+    }
+    if rolled_back {
+      let _ = std::fs::remove_file(&incomplete);
     }
     return Err(err);
+  }
+  // Whole group landed: clear the marker. Failure to clear is not fatal
+  // here (data is complete); the next launch would clean the listed
+  // files and re-migrate from the still-intact legacy copy.
+  if let Err(err) = std::fs::remove_file(&incomplete) {
+    eprintln!(
+      "[portable] migration landed but failed to clear incomplete marker {}: {err}",
+      incomplete.display()
+    );
   }
   Ok(())
 }
@@ -3821,7 +3956,10 @@ pub fn run() {
 
 #[cfg(all(test, desktop))]
 mod portable_migration_tests {
-  use super::{is_account_group_file, migrate_legacy_tree, should_skip_legacy_entry};
+  use super::{
+    cleanup_incomplete_migration, is_account_group_file, migrate_legacy_tree,
+    should_skip_legacy_entry,
+  };
   use std::path::{Path, PathBuf};
 
   struct TempDir(PathBuf);
@@ -3895,6 +4033,56 @@ mod portable_migration_tests {
     );
     assert!(!portable.0.join("cue-callback-port").exists());
     assert!(legacy.0.join("accounts.json").exists());
+    // Complete landing clears the incomplete marker.
+    assert!(!portable
+      .0
+      .join(crate::storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER)
+      .exists());
+  }
+
+  #[test]
+  fn partial_landing_marker_cleanup_allows_retry() {
+    let legacy = TempDir::new("legacy-partial");
+    let portable = TempDir::new("portable-partial");
+    std::fs::write(
+      legacy.0.join("accounts.json"),
+      br#"{"version":2,"accounts":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(legacy.0.join("accounts.json.bak"), b"{}").unwrap();
+    // Simulate power loss mid-landing: one sentinel landed, marker left.
+    std::fs::write(portable.0.join("accounts.json"), b"{\"partial\"").unwrap();
+    let incomplete = portable
+      .0
+      .join(crate::storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
+    std::fs::write(&incomplete, "accounts.json\t9\naccounts.json.bak\t2\n").unwrap();
+    // An unlisted portable file must survive cleanup.
+    std::fs::write(portable.0.join("settings.json"), b"{}").unwrap();
+
+    cleanup_incomplete_migration(&portable.0, &incomplete)
+      .expect("partial cleanup should succeed");
+    assert!(!portable.0.join("accounts.json").exists());
+    assert!(!incomplete.exists());
+    assert!(portable.0.join("settings.json").exists());
+
+    migrate_legacy_tree(&legacy.0, &portable.0).expect("retry should land full group");
+    assert_eq!(
+      std::fs::read(portable.0.join("accounts.json")).unwrap(),
+      br#"{"version":2,"accounts":[]}"#
+    );
+    assert!(portable.0.join("accounts.json.bak").exists());
+  }
+
+  #[test]
+  fn incomplete_marker_with_unlisted_name_refuses_cleanup() {
+    let portable = TempDir::new("portable-marker-bad");
+    std::fs::write(portable.0.join("settings.json"), b"{}").unwrap();
+    let incomplete = portable
+      .0
+      .join(crate::storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
+    std::fs::write(&incomplete, "settings.json\t2\n").unwrap();
+    assert!(cleanup_incomplete_migration(&portable.0, &incomplete).is_err());
+    assert!(portable.0.join("settings.json").exists());
   }
 
   #[test]

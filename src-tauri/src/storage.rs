@@ -26,6 +26,14 @@ pub const ACCOUNT_STORE_SENTINELS: [&str; 3] =
 /// legacy data out forever); the next launch retries the migration.
 pub const PORTABLE_MIGRATION_FAILED_MARKER: &str = ".portable-migration-failed";
 
+/// Marker written before portable migration lands any file, listing the
+/// account-group files about to land; removed only after the whole group
+/// is in place. If it survives to the next launch, landing was cut short
+/// (power loss / kill) and the portable dir may hold a partial sentinel
+/// set: that partial set must not seal the legacy data out, so startup
+/// removes the listed files and retries the migration from legacy.
+pub const PORTABLE_MIGRATION_INCOMPLETE_MARKER: &str = ".portable-migration-incomplete";
+
 pub fn has_account_store_data(dir: &Path) -> bool {
   // A metadata error is treated as "data present": never migrate over,
   // and never fall through to creating an empty store, on uncertainty.
