@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::sync::{oneshot, watch, Semaphore};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
@@ -155,10 +155,31 @@ impl Client {
       .await
       .map_err(|e| format!("派活服务器请求失败: {e}"))?;
     let status = resp.status();
-    let value: Value = resp
-      .json()
+    let text = resp
+      .text()
       .await
-      .map_err(|e| format!("派活服务器响应不是有效 JSON（地址可能填错）: {e}"))?;
+      .map_err(|e| format!("派活服务器响应读取失败: {e}"))?;
+    // Status first, JSON second: a 401 must read as a bad desktop token
+    // (口令错误提示 + 60s 退避) even when the body is not JSON, e.g. a
+    // Cloudflare edge error page in front of the Worker.
+    if status.as_u16() == 401 {
+      let msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+          v.get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+        })
+        .unwrap_or_else(|| "valid token required".to_string());
+      return Err(format!("派活服务器 {status}: {msg}"));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| {
+      if status.is_success() {
+        format!("派活服务器响应不是有效 JSON（地址可能填错）: {e}")
+      } else {
+        format!("派活服务器 {status}: 响应不是有效 JSON（地址可能填错）")
+      }
+    })?;
     if !value.is_object() {
       return Err("派活服务器响应结构异常（地址可能填错）".to_string());
     }
@@ -192,8 +213,11 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
       })
     })
     .collect();
+  // Same boundary as execution: groups containing any non-whitelist /
+  // external (api/cli) member are rejected at run time, so do not even
+  // advertise them as dispatch targets in the heartbeat.
   let groups: Vec<Value> = mgr
-    .list_im_group_summaries()
+    .list_dispatchable_group_summaries()
     .await
     .iter()
     .map(|(id, name, mode)| json!({ "id": id, "name": name, "mode": mode }))
@@ -228,8 +252,44 @@ fn classify_error(msg: &str) -> &'static str {
   }
 }
 
+/// Append one line to <app_data_dir>/dispatch-bridge.log. Best-effort:
+/// any IO failure is swallowed so logging can never crash the bridge.
+/// Never includes token or prompt.
+fn append_dispatch_log(
+  log_dir: Option<&std::path::Path>,
+  task_id: &str,
+  status: &str,
+  epoch: u64,
+  error: &str,
+) {
+  let Some(dir) = log_dir else { return };
+  let clean: String = error
+    .chars()
+    .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+    .take(500)
+    .collect();
+  let line = format!(
+    "{} task={} status={} epoch={} error={}\n",
+    now_ms(),
+    task_id,
+    status,
+    epoch,
+    clean
+  );
+  let _ = std::fs::create_dir_all(dir);
+  use std::io::Write;
+  if let Ok(mut f) = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(dir.join("dispatch-bridge.log"))
+  {
+    let _ = f.write_all(line.as_bytes());
+  }
+}
+
 async fn report_result(
   client: &Client,
+  log_dir: Option<&std::path::Path>,
   task_id: &str,
   epoch: u64,
   status: &str,
@@ -245,11 +305,22 @@ async fn report_result(
       "status": status, "result": result, "error": error,
       "epoch": epoch, "error_kind": error_kind,
     });
-    match client
+    // A 200 without ok==true is a fake success (wrong server / edge page):
+    // treat it as a failure so it retries and leaves a trace instead of
+    // silently stranding the finished task until lease expiry.
+    let outcome = match client
       .post(&format!("/v1/desktop/tasks/{task_id}/result"), body)
       .await
     {
-      Ok(_) => return,
+      Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => Ok(()),
+      Ok(v) => Err(format!(
+        "派活服务器回报响应 ok!=true（假成功，地址可能填错）ok={:?}",
+        v.get("ok")
+      )),
+      Err(e) => Err(e),
+    };
+    match outcome {
+      Ok(()) => return,
       Err(_) if attempt < 2 => tokio::time::sleep(Duration::from_secs(2 << attempt)).await,
       Err(e) => {
         // Keep a local trace: a lost result otherwise only surfaces as a
@@ -257,6 +328,7 @@ async fn report_result(
         eprintln!(
           "[dispatch] result report failed task={task_id} status={status} epoch={epoch}: {e}"
         );
+        append_dispatch_log(log_dir, task_id, status, epoch, &e);
         return;
       }
     }
@@ -288,12 +360,14 @@ async fn execute_task(
     .unwrap_or_default()
     .to_string();
 
+  let log_dir = app.path().app_data_dir().ok();
   if runtime.generation.load(Ordering::SeqCst) != gen_id {
     // Stale generation (disabled/reconfigured after claim): do not execute.
     // Report cancelled best-effort so the queue does not wait out the lease.
     let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
     report_result(
       &client,
+      log_dir.as_deref(),
       &task_id,
       epoch,
       "cancelled",
@@ -306,6 +380,30 @@ async fn execute_task(
   let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
   if let Ok(mut map) = runtime.cancels.lock() {
     map.insert(task_id.clone(), cancel_tx);
+  }
+  // Close the stop() race: if stop() ran between the generation check above
+  // and registering our cancel sender, its drain missed us and nothing would
+  // ever fire this cancel. Recheck after registering; if already stopped,
+  // fire our own cancel immediately and do not execute.
+  if runtime.generation.load(Ordering::SeqCst) != gen_id {
+    if let Ok(mut map) = runtime.cancels.lock() {
+      if let Some(tx) = map.remove(&task_id) {
+        let _ = tx.send(());
+      }
+    }
+    drop(cancel_rx);
+    let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+    report_result(
+      &client,
+      log_dir.as_deref(),
+      &task_id,
+      epoch,
+      "cancelled",
+      None,
+      Some("cancelled: 配置已变更，未执行".to_string()),
+    )
+    .await;
+    return;
   }
 
   let mgr_exec = Arc::clone(&mgr);
@@ -384,7 +482,16 @@ async fn execute_task(
     map.remove(&task_id);
   }
   let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-  report_result(&client, &task_id, epoch, outcome.0, outcome.1, outcome.2).await;
+  report_result(
+    &client,
+    log_dir.as_deref(),
+    &task_id,
+    epoch,
+    outcome.0,
+    outcome.1,
+    outcome.2,
+  )
+  .await;
   runtime.set_status(gen_id, |s| {
     s.handled_count = s.handled_count.saturating_add(1);
   });

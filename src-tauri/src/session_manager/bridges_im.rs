@@ -388,6 +388,32 @@ impl SessionManager {
       .collect()
   }
 
+  /// Group summaries safe to advertise to the dispatch bridge: excludes any
+  /// group containing a non-whitelist member (external api/cli or
+  /// grok/instinct/custom-*), matching the execution-time rejection in
+  /// dispatch_im_inbound_to_group_wait(reject_external_members=true).
+  #[cfg(desktop)]
+  pub(crate) async fn list_dispatchable_group_summaries(
+    &self,
+  ) -> Vec<(String, String, &'static str)> {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .group_chats
+      .iter()
+      .filter(|g| g.members.iter().all(|m| m.provider_id.is_dispatch_allowed()))
+      .map(|g| {
+        let mode = match g.workflow_mode {
+          GroupWorkflowMode::Parallel => "并发问答",
+          GroupWorkflowMode::Review => "协作评审",
+          GroupWorkflowMode::A2aRelay => "AI互传接力",
+          GroupWorkflowMode::Commander => "指挥官统筹",
+        };
+        (g.id.clone(), g.name.clone(), mode)
+      })
+      .collect()
+  }
+
   #[cfg(desktop)]
   pub(crate) async fn update_im_wechat_cursor(&self, channel_id: &str, updates_buf: &str) {
     let mut locked = self.inner.lock().await;

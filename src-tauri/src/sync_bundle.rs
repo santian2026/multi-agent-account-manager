@@ -32,7 +32,9 @@ pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
   Some(v) => v,
-  None => "https://sync.ldjx7.qzz.io",
+  // Default relay is the user's self-hosted sync Worker, not the upstream
+  // official relay. Build-time MAAM_RELAY_URL still overrides.
+  None => "https://diehao-sync-server.976561715qwe-b2e.workers.dev",
 };
 type _HmacCheck = Hmac<Sha256>;
 
