@@ -942,6 +942,8 @@ Section Uninstall
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; Portable data next to the executable (only when checkbox selected)
+    RmDir /r "$INSTDIR\app-data"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

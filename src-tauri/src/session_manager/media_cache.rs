@@ -1020,8 +1020,7 @@ impl SessionManager {
     {
       let directory = self
         .configured_download_directory()
-        .or_else(|| app.path().download_dir().ok().filter(|path| path.is_dir()))
-        .or_else(|| app.path().desktop_dir().ok())
+        .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("downloads")))
         .or_else(|| app.path().app_data_dir().ok())
         .ok_or_else(|| "无法获取下载目录".to_string())?;
       let dest = tauri::async_runtime::spawn_blocking(move || {

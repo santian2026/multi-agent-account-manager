@@ -2055,7 +2055,7 @@ impl SessionManager {
     let (saved_path, download_id) = {
       let base_dir = self
         .configured_download_directory()
-        .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
+        .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("downloads")))
         .unwrap_or_else(|| app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from(".")));
       let dest = Self::write_download_file(&base_dir, &filename, |output| {
         std::io::Write::write_all(output, content.as_bytes())
@@ -2240,7 +2240,7 @@ impl SessionManager {
       let filename = format!("maam-protocol-capture-{}.json", now_ms() / 1000);
       let base_dir = self
         .configured_download_directory()
-        .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
+        .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("downloads")))
         .unwrap_or_else(|| app_data_dir.clone());
       let dl_dest = base_dir.join(&filename);
       let (saved_path, download_id) = if std::fs::write(&dl_dest, pretty.as_bytes()).is_ok() {

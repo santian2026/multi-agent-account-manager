@@ -715,7 +715,7 @@ async fn pick_download_directory(
     let mut dialog = app.dialog().file().set_parent(&webview.window());
     if let Some(directory) = current_directory
       .filter(|path| path.is_absolute() && path.is_dir())
-      .or_else(|| app.path().download_dir().ok())
+      .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("downloads")))
     {
       dialog = dialog.set_directory(directory);
     }
@@ -2871,7 +2871,7 @@ async fn window_control(
 }
 
 #[cfg(desktop)]
-fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
+fn legacy_app_data_dir() -> Option<std::path::PathBuf> {
   #[cfg(target_os = "macos")]
   {
     return std::env::var_os("HOME").map(|home| {
@@ -2915,10 +2915,20 @@ fn try_forward_cue_callback_from_cli() -> bool {
   let Some(raw_url) = callback_url else {
     return false;
   };
-  let Some(app_data_dir) = resolve_default_app_data_dir() else {
-    return true;
-  };
-  let Ok(port_raw) = std::fs::read_to_string(app_data_dir.join("cue-callback-port")) else {
+  // Portable layout first (<exe>/app-data), legacy %APPDATA% as fallback.
+  let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+  if let Ok(exe) = std::env::current_exe() {
+    if let Some(dir) = exe.parent() {
+      candidates.push(dir.join("app-data"));
+    }
+  }
+  if let Some(legacy) = legacy_app_data_dir() {
+    candidates.push(legacy);
+  }
+  let Some(port_raw) = candidates
+    .iter()
+    .find_map(|d| std::fs::read_to_string(d.join("cue-callback-port")).ok())
+  else {
     return true;
   };
   let Ok(port) = port_raw.trim().parse::<u16>() else {
@@ -2935,6 +2945,36 @@ fn try_forward_cue_callback_from_cli() -> bool {
     let _ = stream.flush();
   }
   true
+}
+
+/// One-time migration: portable <exe>/app-data has no store yet but the
+/// legacy per-user app-data dir does -> copy it over (legacy kept intact).
+#[cfg(desktop)]
+fn migrate_legacy_app_data(app_data_dir: &std::path::Path) {
+  if app_data_dir.join("accounts.json").exists() {
+    return;
+  }
+  let Some(legacy) = legacy_app_data_dir() else { return };
+  if legacy == app_data_dir || !legacy.join("accounts.json").exists() {
+    return;
+  }
+  fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+      let entry = entry?;
+      let target = dst.join(entry.file_name());
+      if entry.file_type()?.is_dir() {
+        copy_dir(&entry.path(), &target)?;
+      } else if !target.exists() {
+        std::fs::copy(entry.path(), &target)?;
+      }
+    }
+    Ok(())
+  }
+  match copy_dir(&legacy, app_data_dir) {
+    Ok(()) => eprintln!("[portable] migrated legacy app data from {}", legacy.display()),
+    Err(err) => eprintln!("[portable] legacy migration failed: {err}"),
+  }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2970,6 +3010,8 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
+      #[cfg(desktop)]
+      migrate_legacy_app_data(&app_data_dir);
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 

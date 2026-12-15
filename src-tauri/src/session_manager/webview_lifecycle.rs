@@ -1143,13 +1143,13 @@ impl SessionManager {
     url: &Url,
     current_dest: &std::path::Path,
   ) -> PathBuf {
+    // Portable default: downloads land in <app-data>/downloads next to the
+    // executable (F: drive install => F: drive downloads), never C: Downloads.
     let fallback_dir = app
       .path()
-      .download_dir()
-      .ok()
-      .or_else(|| app.path().desktop_dir().ok())
-      .or_else(|| app.path().home_dir().ok())
-      .unwrap_or_else(std::env::temp_dir);
+      .app_data_dir()
+      .map(|d| d.join("downloads"))
+      .unwrap_or_else(|_| std::env::temp_dir());
 
     let raw_parent = current_dest
       .parent()
