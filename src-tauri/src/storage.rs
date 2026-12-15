@@ -370,6 +370,10 @@ pub struct DispatchBridgeConfig {
   // 同步/导出包（SyncBundlePayload）不包含 AppSettings，本字段不会进同步包。
   #[serde(default)]
   pub token: String,
+  // Snapshot-only flag: true when a token is stored. Snapshot clears `token`
+  // so the secret never reaches the frontend; UI uses this for placeholder.
+  #[serde(default)]
+  pub token_set: bool,
   #[serde(default = "default_dispatch_poll_secs")]
   pub poll_interval_secs: u16,
 }
@@ -384,6 +388,7 @@ impl Default for DispatchBridgeConfig {
       enabled: false,
       server_url: String::new(),
       token: String::new(),
+      token_set: false,
       poll_interval_secs: default_dispatch_poll_secs(),
     }
   }

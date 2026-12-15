@@ -5849,6 +5849,7 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
 }
 
 async function maybeAutoCheckForUpdates(): Promise<void> {
+  return; // self-built fork: in-app update check disabled
   if (updateState.checking || updateState.installing) return;
   const now = Date.now();
   if (updateState.lastCheckedAt === 0) {
@@ -6347,7 +6348,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/santian2026/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
           </div>
         </div>
@@ -22905,7 +22906,7 @@ function renderImChannelsSettingsCard(
         <strong>${tHtml("三天直调派活")}</strong>
         <span class="shortcut-status-pill ${dispatchSt?.connected ? "ok" : dispatchSt?.lastError ? "err" : ""}" title="${escapeHtml(dispatchSt?.lastError ?? "")}">${escapeHtml(dispatchSt?.stateLabel || (dispatchCfg.enabled ? t("正在运行") : t("未启用")))}</span>
       </div>
-      <div class="modal-hint">${tHtml("桌面端主动轮询自建派活服务器领取任务，本地执行后回传结果。不开入站端口，不启用电脑操控。")}</div>
+      <div class="modal-hint">${tHtml("桌面端主动轮询自建派活服务器领取任务，本地执行后回传结果。不开入站端口，不启用电脑操控。桌面派活口令只许领任务/回传，不能建任务或读历史；与助手口令分开设置。")}</div>
       <label class="setting-row" for="modal-dispatch-enabled-checkbox">
         <span class="setting-label">${tHtml("启用直调派活")}</span>
         <input id="modal-dispatch-enabled-checkbox" class="setting-checkbox" type="checkbox" ${dispatchCfg.enabled ? "checked" : ""} ${dispatchSaving ? "disabled" : ""} />
@@ -22916,8 +22917,8 @@ function renderImChannelsSettingsCard(
           <input id="modal-dispatch-url-input" class="modal-input" type="text" placeholder="https://…" value="${escapeHtml(dispatchCfg.serverUrl)}" ${dispatchSaving ? "disabled" : ""} />
         </div>
         <div>
-          <label class="bridge-sub-label" for="modal-dispatch-token-input">${tHtml("桌面侧 token（至少 24 位）")}</label>
-          <input id="modal-dispatch-token-input" class="modal-input" type="password" autocomplete="off" value="${escapeHtml(dispatchCfg.token)}" ${dispatchSaving ? "disabled" : ""} />
+          <label class="bridge-sub-label" for="modal-dispatch-token-input">${tHtml("桌面派活口令（至少 24 位，与助手口令是不同一串）")}</label>
+          <input id="modal-dispatch-token-input" class="modal-input" type="password" autocomplete="off" placeholder="${dispatchCfg.tokenSet ? tHtml("已保存，留空不修改") : tHtml("填桌面派活口令")}" value="${escapeHtml(dispatchCfg.token)}" ${dispatchSaving ? "disabled" : ""} />
         </div>
       </div>
       <div class="bridge-grid">

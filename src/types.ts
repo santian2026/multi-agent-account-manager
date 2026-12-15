@@ -110,6 +110,7 @@ export interface ImChannelSaveResponse {
 export interface DispatchBridgeConfig {
   enabled: boolean;
   serverUrl: string;
+  tokenSet?: boolean;
   token: string;
   pollIntervalSecs: number;
 }

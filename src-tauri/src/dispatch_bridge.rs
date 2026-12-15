@@ -146,6 +146,8 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
     .list_bridge_accounts()
     .await
     .iter()
+    // External API/CLI members are never dispatch targets (command boundary).
+    .filter(|a| !a.is_external)
     .map(|a| {
       json!({
         "provider_id": a.provider_id,
@@ -175,11 +177,37 @@ async fn heartbeat(client: &Client, mgr: &Arc<SessionManager>) -> Result<(), Str
   Ok(())
 }
 
-async fn report_result(client: &Client, task_id: &str, status: &str, result: Option<String>, error: Option<String>) {
+fn classify_error(msg: &str) -> &'static str {
+  // Permanent: retrying the same task cannot succeed (bad target, logged
+  // out, external member). Everything else may have executed: unknown.
+  const PERMANENT: &[&str] = &[
+    "未找到", "重新登录", "登录态", "未知 provider", "缺 group_id",
+    "外部成员", "无效", "已被删除", "高危操作确认",
+  ];
+  if PERMANENT.iter().any(|m| msg.contains(m)) {
+    "permanent"
+  } else {
+    "unknown"
+  }
+}
+
+async fn report_result(
+  client: &Client,
+  task_id: &str,
+  epoch: u64,
+  status: &str,
+  result: Option<String>,
+  error: Option<String>,
+) {
   // Idempotent on the Worker side; retry a few times so a transient network
-  // blip does not strand a finished task until lease expiry.
+  // blip does not strand a finished task until lease expiry. Epoch fences
+  // late results after redrive/reclaim.
+  let error_kind = error.as_deref().map(classify_error);
   for attempt in 0..3 {
-    let body = json!({ "status": status, "result": result, "error": error });
+    let body = json!({
+      "status": status, "result": result, "error": error,
+      "epoch": epoch, "error_kind": error_kind,
+    });
     match client
       .post(&format!("/v1/desktop/tasks/{task_id}/result"), body)
       .await
@@ -233,15 +261,21 @@ async fn execute_task(
       if group_id.is_empty() {
         return Err("任务缺 group_id".to_string());
       }
+      // Summary = commander synthesis when present; 780s deadline (< 840s
+      // task timeout < 900s lease), 50 idle ticks x 400ms = 20s idle finish
+      // so commander inter-round gaps do not cut the flow off.
       mgr_exec
-        .dispatch_im_inbound_to_group(
+        .dispatch_im_inbound_to_group_wait(
           &app_exec,
           group_id,
           "三天派活",
           &prompt,
           None,
-          ImChannelReplyMode::All,
+          ImChannelReplyMode::Summary,
           cancel_rx,
+          780,
+          50,
+          true,
         )
         .await
     } else {
@@ -256,6 +290,9 @@ async fn execute_task(
       let Some(provider_id) = ProviderId::parse(provider_raw) else {
         return Err(format!("未知 provider_id: {provider_raw}"));
       };
+      if provider_id.is_external() {
+        return Err("直调派活拒绝 API/CLI 外部成员目标（安全边界）".to_string());
+      }
       mgr_exec
         .execute_bridge_ai_turn(&app_exec, &provider_id, uuid, &prompt, &[], None, cancel_rx)
         .await
@@ -285,7 +322,8 @@ async fn execute_task(
   if let Ok(mut map) = runtime.cancels.lock() {
     map.remove(&task_id);
   }
-  report_result(&client, &task_id, outcome.0, outcome.1, outcome.2).await;
+  let epoch = task.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+  report_result(&client, &task_id, epoch, outcome.0, outcome.1, outcome.2).await;
   runtime.set_status(gen_id, |s| {
     s.handled_count = s.handled_count.saturating_add(1);
   });
@@ -345,62 +383,68 @@ async fn run_dispatch_worker(
       }
     }
 
-    // Only claim when a slot is free, so claimed tasks never burn lease in a local queue.
+    // Claim only when a slot is free (claimed tasks never burn lease in a
+    // local queue), but poll either way with claim=false so cancel_ids are
+    // delivered even when both slots are busy.
     let permit = match Arc::clone(&semaphore).try_acquire_owned() {
       Ok(p) => Some(p),
       Err(_) => None,
     };
-    if let Some(permit) = permit {
-      let running_ids: Vec<String> = runtime
-        .cancels
-        .lock()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-      match client
-        .post("/v1/desktop/poll", json!({ "running_ids": running_ids }))
-        .await
-      {
-        Ok(value) => {
-          backoff = poll_interval;
-          runtime.set_status(gen_id, |s| {
-            s.connected = true;
-            s.last_poll_at_ms = Some(now_ms());
-            s.last_error = None;
-          });
-          if let Some(cancel_ids) = value.get("cancel_ids").and_then(|v| v.as_array()) {
-            if let Ok(mut map) = runtime.cancels.lock() {
-              for id in cancel_ids.iter().filter_map(|v| v.as_str()) {
-                if let Some(tx) = map.remove(id) {
-                  let _ = tx.send(());
-                }
+    let can_claim = permit.is_some();
+    let running_ids: Vec<String> = runtime
+      .cancels
+      .lock()
+      .map(|m| m.keys().cloned().collect())
+      .unwrap_or_default();
+    let mut claimed_task = false;
+    match client
+      .post(
+        "/v1/desktop/poll",
+        json!({ "running_ids": running_ids, "claim": can_claim }),
+      )
+      .await
+    {
+      Ok(value) => {
+        backoff = poll_interval;
+        runtime.set_status(gen_id, |s| {
+          s.connected = true;
+          s.last_poll_at_ms = Some(now_ms());
+          s.last_error = None;
+        });
+        if let Some(cancel_ids) = value.get("cancel_ids").and_then(|v| v.as_array()) {
+          if let Ok(mut map) = runtime.cancels.lock() {
+            for id in cancel_ids.iter().filter_map(|v| v.as_str()) {
+              if let Some(tx) = map.remove(id) {
+                let _ = tx.send(());
               }
             }
           }
-          match value.get("task") {
-            Some(task) if !task.is_null() => {
-              let task = task.clone();
-              let rt = Arc::clone(&runtime);
-              let mgr2 = Arc::clone(&mgr);
-              let app2 = app.clone();
-              let client2 = Arc::clone(&client);
-              tauri::async_runtime::spawn(async move {
-                execute_task(rt, mgr2, app2, client2, task, gen_id, permit).await;
-              });
-              continue; // poll again immediately to fill the second slot
-            }
-            _ => drop(permit),
+        }
+        if let (Some(permit), Some(task)) = (permit, value.get("task")) {
+          if !task.is_null() {
+            let task = task.clone();
+            let rt = Arc::clone(&runtime);
+            let mgr2 = Arc::clone(&mgr);
+            let app2 = app.clone();
+            let client2 = Arc::clone(&client);
+            tauri::async_runtime::spawn(async move {
+              execute_task(rt, mgr2, app2, client2, task, gen_id, permit).await;
+            });
+            claimed_task = true;
           }
         }
-        Err(e) => {
-          drop(permit);
-          runtime.set_status(gen_id, |s| {
-            s.connected = false;
-            s.state_label = "轮询失败，退避重试".to_string();
-            s.last_error = Some(e.chars().take(240).collect());
-          });
-          backoff = (backoff * 2).min(Duration::from_secs(60));
-        }
       }
+      Err(e) => {
+        runtime.set_status(gen_id, |s| {
+          s.connected = false;
+          s.state_label = "轮询失败，退避重试".to_string();
+          s.last_error = Some(e.chars().take(240).collect());
+        });
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+      }
+    }
+    if claimed_task {
+      continue; // poll again immediately to fill the second slot
     }
 
     tokio::select! {

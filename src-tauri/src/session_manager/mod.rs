@@ -1853,7 +1853,14 @@ impl SessionManager {
       conflicts: locked.conflicts.clone(),
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
-      settings: locked.store.settings.clone(),
+      settings: {
+        // Never send the dispatch desktop token to the frontend.
+        let mut settings = locked.store.settings.clone();
+        settings.dispatch_bridge.token_set =
+          !settings.dispatch_bridge.token.is_empty();
+        settings.dispatch_bridge.token.clear();
+        settings
+      },
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats: locked.store.group_chats.clone(),

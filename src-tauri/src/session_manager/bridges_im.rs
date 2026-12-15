@@ -694,6 +694,41 @@ impl SessionManager {
     reply_mode: crate::storage::ImChannelReplyMode,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
   ) -> Result<String, String> {
+    // Manual IM path defaults: 180s deadline, ~1.2s idle finish.
+    self
+      .dispatch_im_inbound_to_group_wait(
+        app, group_id, sender_label, content, target_members, reply_mode,
+        cancel_rx, 180, 3, false,
+      )
+      .await
+  }
+
+  /// Group dispatch with caller-tuned wait. Dispatch bridge passes a long
+  /// deadline/idle window so commander multi-round flows are not cut off,
+  /// and reject_external_members=true so API/CLI members never run via dispatch.
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn dispatch_im_inbound_to_group_wait(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    sender_label: &str,
+    content: &str,
+    target_members: Option<Vec<AccountKey>>,
+    reply_mode: crate::storage::ImChannelReplyMode,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    deadline_secs: u64,
+    idle_ticks_needed: u32,
+    reject_external_members: bool,
+  ) -> Result<String, String> {
+    if reject_external_members {
+      let locked = self.inner.lock().await;
+      if let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
+        if grp.members.iter().any(|m| m.provider_id.is_external()) {
+          return Err("该群含 API/CLI 外部成员，直调派活拒绝执行（安全边界）".to_string());
+        }
+      }
+    }
     let (_, user_msg_id) = self
       .send_group_message_inner(
         app,
@@ -707,8 +742,9 @@ impl SessionManager {
       )
       .await?;
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-    let mut idle_ticks = 0u8;
+    let deadline =
+      tokio::time::Instant::now() + std::time::Duration::from_secs(deadline_secs.max(10));
+    let mut idle_ticks = 0u32;
 
     loop {
       tokio::select! {
@@ -767,7 +803,8 @@ impl SessionManager {
         idle_ticks = 0;
       }
 
-      if idle_ticks >= 3 || tokio::time::Instant::now() >= deadline {
+      let timed_out = tokio::time::Instant::now() >= deadline;
+      if idle_ticks >= idle_ticks_needed.max(1) || timed_out {
         if finished_replies.is_empty() {
           if let Some(err) = first_err {
             return Err(err);
@@ -798,7 +835,12 @@ impl SessionManager {
           })
           .collect::<Vec<_>>()
           .join("\n\n---\n\n");
-        return Ok(formatted);
+        // Deadline hit with only partial replies: say so, never pass off as complete.
+        return Ok(if timed_out {
+          format!("[超时返回：以下为截止时已完成的部分结果，群内可能仍在执行]\n\n{formatted}")
+        } else {
+          formatted
+        });
       }
     }
   }
@@ -941,6 +983,13 @@ impl SessionManager {
     cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
     cfg.token = cfg.token.trim().to_string();
     cfg.poll_interval_secs = cfg.poll_interval_secs.clamp(3, 60);
+    if cfg.token.is_empty() {
+      // Settings UI never receives the stored token (snapshot masks it);
+      // an empty field means "keep the existing desktop token".
+      let locked = self.inner.lock().await;
+      cfg.token = locked.store.settings.dispatch_bridge.token.clone();
+    }
+    cfg.token_set = !cfg.token.is_empty();
     if cfg.enabled {
       cfg.server_url = crate::dispatch_bridge::validate_dispatch_url(&cfg.server_url)?;
       if cfg.token.len() < 24 {
