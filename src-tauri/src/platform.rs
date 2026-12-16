@@ -2990,6 +2990,39 @@ pub fn imported_cookie_to_tauri(
   Ok(cookie)
 }
 
+/// 该 Cookie 按 RFC 6265 作用域规则是否会随请求发往 entry_url。
+/// 导入校验只能对这类 Cookie 用 GetCookies(entry_url) 回读：path=/chat、
+/// host-only doubao.com 等 Cookie 本就不发往 https://www.doubao.com/，
+/// 要求全部出现在入口回读里会把正常导入误报为 domain 不匹配（豆包实测）。
+#[cfg(any(windows, test))]
+fn cookie_spec_sent_to_url(spec: &ImportedCookieSpec, entry_url: &str) -> bool {
+  let Ok(url) = url::Url::parse(entry_url) else {
+    return false;
+  };
+  let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+    return false;
+  };
+  if spec.secure && url.scheme() != "https" {
+    return false;
+  }
+  let domain = spec.domain.to_ascii_lowercase();
+  let domain_host = domain.trim_start_matches('.');
+  let domain_ok = if domain.starts_with('.') {
+    host == domain_host || host.ends_with(&format!(".{domain_host}"))
+  } else {
+    host == domain_host
+  };
+  if !domain_ok {
+    return false;
+  }
+  let cookie_path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
+  let request_path = if url.path().is_empty() { "/" } else { url.path() };
+  request_path == cookie_path
+    || (request_path.starts_with(cookie_path)
+      && (cookie_path.ends_with('/')
+        || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+}
+
 #[cfg(windows)]
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
@@ -3093,35 +3126,58 @@ pub async fn write_windows_cookie_specs(
     .map_err(|_| "写入账号 Cookie 超时".to_string())?
     .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
 
-  let written = read_windows_cookie_specs_for_uri(webview, Vec::new(), Some(entry_url)).await?;
-  let written_by_scope: std::collections::HashMap<_, _> = written
-    .iter()
-    .map(|cookie| {
-      let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
-      ((cookie.name.as_str(), cookie.domain.as_str(), path), cookie)
-    })
-    .collect();
-  let mut expected_by_scope = std::collections::HashMap::new();
+  // 两层回读：全部 Cookie 用 GetCookies(null) 验确实写入 profile；
+  // 只有按作用域本应发往入口的 Cookie，才用 GetCookies(entry_url) 验发送。
+  // 豆包导出含 path=/chat、host-only 等不发往入口根路径的 Cookie，
+  // 一律要求出现在入口回读里会误报 domain 不匹配。
+  let written_all = read_windows_cookie_specs_for_uri(webview, Vec::new(), None).await?;
+  let written_entry =
+    read_windows_cookie_specs_for_uri(webview, Vec::new(), Some(entry_url)).await?;
+  let index_by_scope = |cookies: &[ImportedCookieSpec]| {
+    cookies
+      .iter()
+      .map(|cookie| {
+        let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
+        (
+          (cookie.name.clone(), cookie.domain.to_ascii_lowercase(), path.to_string()),
+          cookie,
+        )
+      })
+      .collect::<std::collections::HashMap<_, _>>()
+  };
+  let all_by_scope = index_by_scope(&written_all);
+  let entry_by_scope = index_by_scope(&written_entry);
+  let spec_matches = |cookie: &ImportedCookieSpec, spec: &ImportedCookieSpec| {
+    cookie.value == spec.value
+      && cookie.secure == spec.secure
+      && cookie.http_only == spec.http_only
+      && spec
+        .same_site
+        .as_ref()
+        .is_none_or(|same_site| cookie.same_site.as_ref() == Some(same_site))
+  };
+  let mut missing: Vec<String> = Vec::new();
   for spec in specs {
     let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
-    expected_by_scope.insert(
-      (spec.name.as_str(), spec.domain.to_ascii_lowercase(), path),
-      spec,
+    let key = (
+      spec.name.clone(),
+      spec.domain.to_ascii_lowercase(),
+      path.to_string(),
     );
+    let written_ok = all_by_scope
+      .get(&key)
+      .is_some_and(|cookie| spec_matches(cookie, spec));
+    let entry_ok = !cookie_spec_sent_to_url(spec, entry_url)
+      || entry_by_scope
+        .get(&key)
+        .is_some_and(|cookie| spec_matches(cookie, spec));
+    if !written_ok || !entry_ok {
+      // 只记名称/域/路径，不记值。
+      missing.push(format!("{}@{} path={}", spec.name, spec.domain, path));
+    }
   }
-  if expected_by_scope.iter().any(|((name, domain, path), spec)| {
-    written_by_scope
-      .get(&(*name, domain.as_str(), *path))
-      .is_none_or(|cookie| {
-        cookie.value != spec.value
-          || cookie.secure != spec.secure
-          || cookie.http_only != spec.http_only
-          || spec
-            .same_site
-            .as_ref()
-            .is_some_and(|same_site| cookie.same_site.as_ref() != Some(same_site))
-      })
-  }) {
+  if !missing.is_empty() {
+    eprintln!("[cookie-import] verify missing count={} cookies={missing:?}", missing.len());
     return Err("部分 Cookie 未写入或对入口地址不发送（domain 作用域不匹配），请重新导出导入".to_string());
   }
   Ok(())
@@ -5000,6 +5056,31 @@ mod tests {
     assert!(parsed[0].secure);
     assert!(parsed[0].http_only);
     assert_eq!(parsed[0].same_site.as_deref(), Some("lax"));
+  }
+
+  #[test]
+  fn cookie_spec_sent_to_url_respects_domain_and_path_scope() {
+    let mk = |domain: &str, path: &str| ImportedCookieSpec {
+      name: "sessionid".to_string(),
+      value: "v".to_string(),
+      domain: domain.to_string(),
+      path: path.to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    let entry = "https://www.doubao.com/";
+    // 豆包关键会话 Cookie：.doubao.com + / 必须发往入口
+    assert!(cookie_spec_sent_to_url(&mk(".doubao.com", "/"), entry));
+    assert!(cookie_spec_sent_to_url(&mk("www.doubao.com", "/"), entry));
+    // 导出里真实存在的非入口作用域 Cookie：不发往入口根路径，不得误报
+    assert!(!cookie_spec_sent_to_url(&mk("www.doubao.com", "/chat"), entry));
+    assert!(!cookie_spec_sent_to_url(&mk("doubao.com", "/"), entry));
+    assert!(!cookie_spec_sent_to_url(&mk(".bytedance.com", "/"), entry));
+    // path 前缀规则
+    assert!(cookie_spec_sent_to_url(&mk(".doubao.com", "/chat"), "https://www.doubao.com/chat/1"));
+    assert!(!cookie_spec_sent_to_url(&mk(".doubao.com", "/chat"), "https://www.doubao.com/chatroom"));
   }
 
   #[test]
