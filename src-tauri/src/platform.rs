@@ -3024,6 +3024,40 @@ fn cookie_spec_sent_to_url(spec: &ImportedCookieSpec, entry_url: &str) -> bool {
         || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
 }
 
+/// 回读缺失清单：name+value 相同且规范化 domain 相等/互为父子域即算写入，
+/// 不比对 Secure/HttpOnly/SameSite（浏览器会规范化）；本应发往入口的
+/// Cookie 还须在入口回读里出现同 name+value。
+#[cfg(any(windows, test))]
+fn cookie_verify_missing(
+  specs: &[ImportedCookieSpec],
+  written_all: &[ImportedCookieSpec],
+  written_entry: &[ImportedCookieSpec],
+  entry_url: &str,
+) -> Vec<String> {
+  let norm = |domain: &str| domain.trim().trim_start_matches('.').to_ascii_lowercase();
+  let domain_related = |a: &str, b: &str| {
+    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+  };
+  let mut missing = Vec::new();
+  for spec in specs {
+    let spec_domain = norm(&spec.domain);
+    let written_ok = written_all.iter().any(|cookie| {
+      cookie.name == spec.name
+        && cookie.value == spec.value
+        && domain_related(&norm(&cookie.domain), &spec_domain)
+    });
+    let entry_ok = !cookie_spec_sent_to_url(spec, entry_url)
+      || written_entry
+        .iter()
+        .any(|cookie| cookie.name == spec.name && cookie.value == spec.value);
+    if !written_ok || !entry_ok {
+      let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
+      missing.push(format!("{}@{} path={}", spec.name, spec.domain, path));
+    }
+  }
+  missing
+}
+
 #[cfg(windows)]
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
@@ -3127,60 +3161,31 @@ pub async fn write_windows_cookie_specs(
     .map_err(|_| "写入账号 Cookie 超时".to_string())?
     .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
 
-  // 两层回读：全部 Cookie 用 GetCookies(null) 验确实写入 profile；
-  // 只有按作用域本应发往入口的 Cookie，才用 GetCookies(entry_url) 验发送。
-  // 豆包导出含 path=/chat、host-only 等不发往入口根路径的 Cookie，
-  // 一律要求出现在入口回读里会误报 domain 不匹配。
-  let written_all = read_windows_cookie_specs_for_uri(webview, Vec::new(), None).await?;
-  let written_entry =
-    read_windows_cookie_specs_for_uri(webview, Vec::new(), Some(entry_url)).await?;
-  let index_by_scope = |cookies: &[ImportedCookieSpec]| {
-    cookies
-      .iter()
-      .map(|cookie| {
-        let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
-        (
-          (cookie.name.clone(), cookie.domain.to_ascii_lowercase(), path.to_string()),
-          // owned 值：闭包返回借用值的 HashMap 生命周期无法推断（Windows 编译 error）。
-          cookie.clone(),
-        )
-      })
-      .collect::<std::collections::HashMap<_, _>>()
-  };
-  let all_by_scope = index_by_scope(&written_all);
-  let entry_by_scope = index_by_scope(&written_entry);
-  let spec_matches = |cookie: &ImportedCookieSpec, spec: &ImportedCookieSpec| {
-    cookie.value == spec.value
-      && cookie.secure == spec.secure
-      && cookie.http_only == spec.http_only
-      && spec
-        .same_site
-        .as_ref()
-        .is_none_or(|same_site| cookie.same_site.as_ref() == Some(same_site))
-  };
+  // 回读校验（宽容匹配）：WebView2/Chromium 会规范化 domain 前导点、
+  // SameSite/Secure/HttpOnly 属性，逐字比对会把正常写入误报为
+  // domain 作用域不匹配（豆包 0.8.3 实测整单失败、登录态没生效）。
+  // 只按 name+value+规范化 domain 验写入；入口发送只验 name+value 出现。
+  // 个别非关键 Cookie 被浏览器拒绝不整单失败（服务端验登录态兜底），
+  // 全部未写入才报错。回读可能滞后于异步提交，重试几次。
   let mut missing: Vec<String> = Vec::new();
-  for spec in specs {
-    let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
-    let key = (
-      spec.name.clone(),
-      spec.domain.to_ascii_lowercase(),
-      path.to_string(),
-    );
-    let written_ok = all_by_scope
-      .get(&key)
-      .is_some_and(|cookie| spec_matches(cookie, spec));
-    let entry_ok = !cookie_spec_sent_to_url(spec, entry_url)
-      || entry_by_scope
-        .get(&key)
-        .is_some_and(|cookie| spec_matches(cookie, spec));
-    if !written_ok || !entry_ok {
-      // 只记名称/域/路径，不记值。
-      missing.push(format!("{}@{} path={}", spec.name, spec.domain, path));
+  for attempt in 0..4 {
+    if attempt > 0 {
+      tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+    let written_all = read_windows_cookie_specs_for_uri(webview, Vec::new(), None).await?;
+    let written_entry =
+      read_windows_cookie_specs_for_uri(webview, Vec::new(), Some(entry_url)).await?;
+    missing = cookie_verify_missing(specs, &written_all, &written_entry, entry_url);
+    if missing.is_empty() {
+      break;
     }
   }
   if !missing.is_empty() {
+    // 只记名称/域/路径，不记值。
     eprintln!("[cookie-import] verify missing count={} cookies={missing:?}", missing.len());
-    return Err("部分 Cookie 未写入或对入口地址不发送（domain 作用域不匹配），请重新导出导入".to_string());
+    if missing.len() >= specs.len() {
+      return Err("Cookie 未写入账号资料，请重新导出导入".to_string());
+    }
   }
   Ok(())
 }
@@ -5083,6 +5088,36 @@ mod tests {
     // path 前缀规则
     assert!(cookie_spec_sent_to_url(&mk(".doubao.com", "/chat"), "https://www.doubao.com/chat/1"));
     assert!(!cookie_spec_sent_to_url(&mk(".doubao.com", "/chat"), "https://www.doubao.com/chatroom"));
+  }
+
+  #[test]
+  fn cookie_verify_missing_tolerates_browser_normalization() {
+    let mk = |name: &str, domain: &str, path: &str, secure: bool, http_only: bool| {
+      ImportedCookieSpec {
+        name: name.to_string(),
+        value: "v".to_string(),
+        domain: domain.to_string(),
+        path: path.to_string(),
+        secure,
+        http_only,
+        same_site: None,
+        max_age_secs: None,
+      }
+    };
+    let entry = "https://www.doubao.com/";
+    let specs = vec![
+      mk("sessionid", ".doubao.com", "/", true, true),
+      mk("hook_slardar_session_id", "www.doubao.com", "/chat", false, false),
+    ];
+    // WebView2 回读：domain 去前导点、属性被规范化，仍应判写入成功
+    let written = vec![
+      mk("sessionid", "doubao.com", "/", true, false),
+      mk("hook_slardar_session_id", ".www.doubao.com", "/chat", false, false),
+    ];
+    let entry_cookies = vec![mk("sessionid", "doubao.com", "/", true, false)];
+    assert!(cookie_verify_missing(&specs, &written, &entry_cookies, entry).is_empty());
+    // 真没写入才报缺失
+    assert_eq!(cookie_verify_missing(&specs, &[], &[], entry).len(), 2);
   }
 
   #[test]
