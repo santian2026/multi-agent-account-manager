@@ -72,11 +72,8 @@ pub async fn check_session(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查请求失败: {e}")),
   };
-  if resp.status().as_u16() == 401 {
+  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
-  if matches!(resp.status().as_u16(), 403 | 429) || resp.status().is_server_error() {
-    return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查被限流/风控 (HTTP {})，未判定登出", resp.status().as_u16()));
   }
   let Ok(text) = resp.text().await else {
     return ProtocolOutcome::FallbackWebView("读取 Hark 会话响应失败".to_string());
@@ -86,9 +83,7 @@ pub async fn check_session(
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
   }
   if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-    let has_user = v.get("user").is_some_and(|u| u.is_object());
-    let has_session = v.get("session").is_some_and(|u| u.is_object());
-    if has_user || has_session {
+    if v.get("user").is_some() || v.get("session").is_some() {
       return ProtocolOutcome::Ok(true);
     }
   }
@@ -347,11 +342,8 @@ pub async fn fetch_account_status(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 Hark 会话失败: {e}")),
   };
-  if sess_resp.status().as_u16() == 401 {
+  if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
-  if matches!(sess_resp.status().as_u16(), 403 | 429) || sess_resp.status().is_server_error() {
-    return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查被限流/风控 (HTTP {})，未判定登出", sess_resp.status().as_u16()));
   }
   let sess_text = sess_resp.text().await.unwrap_or_default();
   let trimmed = sess_text.trim();
@@ -361,9 +353,7 @@ pub async fn fetch_account_status(
   let Ok(sess_val) = serde_json::from_str::<Value>(trimmed) else {
     return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
   };
-  if !sess_val.get("user").is_some_and(|u| u.is_object())
-    && !sess_val.get("session").is_some_and(|u| u.is_object())
-  {
+  if sess_val.get("user").is_none() && sess_val.get("session").is_none() {
     return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
   }
   let mut email = sess_val
@@ -388,7 +378,7 @@ pub async fn fetch_account_status(
     .await
   {
     let code = bill_resp.status().as_u16();
-    if code == 401 {
+    if code == 401 || code == 403 {
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
     if bill_resp.status().is_success() {

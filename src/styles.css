@@ -9444,6 +9444,35 @@ body,
   }
 }
 
+.sponsor-modal-card {
+  text-align: center;
+  align-items: center;
+  max-width: 640px;
+}
+
+.sponsor-qr-grid {
+  margin: 6px 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.sponsor-qr-img {
+  width: 170px;
+  height: 220px;
+  object-fit: contain;
+  display: block;
+}
+
+@media (max-width: 480px) {
+  .sponsor-qr-img {
+    width: 140px;
+    height: 180px;
+  }
+}
+
 .community-qr-placeholder {
   width: 216px;
   height: 160px;
@@ -9577,6 +9606,10 @@ body,
 
 .wx-desktop > .inline-modal .dashboard-modal-card {
   width: min(860px, calc(100vw - 48px));
+}
+
+.wx-desktop > .inline-modal .sponsor-modal-card {
+  width: min(640px, calc(100vw - 48px));
 }
 
 .wx-desktop > .inline-modal .note-editor-card {

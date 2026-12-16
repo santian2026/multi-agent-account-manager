@@ -51,9 +51,6 @@ import type {
   DesktopPermissionStatus,
   DirectChatTopic,
   DirectUploadAttachment,
-  DispatchBridgeConfig,
-  DispatchBridgeStatus,
-  DispatchSaveResponse,
   DownloadNoticeEvent,
   ExternalAgentKind,
   ExternalAgentRecord,
@@ -222,7 +219,7 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
 
-type SettingsTab = "general" | "appearance" | "automation" | "notifications" | "integrations" | "network" | "errors";
+type SettingsTab = "general" | "appearance" | "automation" | "notifications" | "integrations" | "network";
 
 type ModalMode =
   | { kind: "none" }
@@ -390,12 +387,6 @@ type ModalMode =
       bridgeSaving?: boolean;
       bridgeMessage?: string | null;
       imStatuses?: ImChannelRuntimeStatus[];
-      dispatchStatus?: DispatchBridgeStatus | null;
-      dispatchStatusFailed?: boolean;
-      dispatchDraft?: DispatchBridgeConfig | null;
-      dispatchSaving?: boolean;
-      dispatchClearConfirm?: boolean;
-      dispatchMessage?: string | null;
       imEditing?: ImChannelConfig | null;
       imSaving?: boolean;
       imMessage?: string | null;
@@ -484,6 +475,7 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
+  | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";
@@ -1631,6 +1623,7 @@ const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="cu
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
+const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.2-8.5C1 9.1 2.7 5 6.5 5c2.2 0 4 1.2 5.5 3 1.5-1.8 3.3-3 5.5-3C21.3 5 23 9.1 21.2 12.5 19 16.5 12 21 12 21z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
@@ -2730,57 +2723,6 @@ let desktopControlProgress: DesktopControlProgressPayload | null = null;
 let draggingAccountUuid: string | null = null;
 let draggingAccountProviderId: ProviderId | null = null;
 
-
-// ---- 报错记录（设置 → 报错记录，用户可直接查看/一键复制）----
-type ErrorLogEntry = { atMs: number; category: string; message: string };
-let errorLogEntries: ErrorLogEntry[] = [];
-let errorLogLoaded = false;
-const lastRecordedError = new Map<string, number>();
-const ERROR_NOTICE_RE = /失败|错误|异常|拒绝|无法|失效|超时|不匹配|未写入|请重新|缺少|无效|过期|failed|error|denied|invalid|expired|timeout|forbidden/i;
-
-function categorizeError(text: string): string {
-  if (/cookie|导入/i.test(text)) return "导入";
-  if (/派活|dispatch/i.test(text)) return "派活";
-  if (/更新|update|下载.*安装|安装包/i.test(text)) return "更新";
-  if (/登录|授权|oauth|token|session|账号/i.test(text)) return "登录";
-  return "其他";
-}
-
-function recordError(category: string, message: string): void {
-  const msg = message.trim().slice(0, 1000);
-  if (!msg) return;
-  const key = `${category}|${msg}`;
-  const now = Date.now();
-  if (now - (lastRecordedError.get(key) ?? 0) < 10000) return;
-  lastRecordedError.set(key, now);
-  errorLogEntries = [{ atMs: now, category, message: msg }, ...errorLogEntries].slice(0, 300);
-  void invoke("record_error_log", { category, message: msg }).catch(() => {});
-}
-
-async function loadErrorLog(): Promise<void> {
-  try {
-    errorLogEntries = await invoke<ErrorLogEntry[]>("get_error_log");
-    errorLogLoaded = true;
-    if (modal.kind === "settings" && modal.tab === "errors") rerenderPreservingScroll();
-  } catch {
-    errorLogLoaded = true;
-  }
-}
-
-function formatErrorLogText(): string {
-  return errorLogEntries
-    .map((e) => `${new Date(e.atMs).toLocaleString()} [${e.category}] ${e.message}`)
-    .join("\n");
-}
-
-
-window.addEventListener("error", (ev) => {
-  if (ev.message) recordError("其他", ev.message);
-});
-window.addEventListener("unhandledrejection", (ev) => {
-  recordError("其他", String(ev.reason ?? "未处理的异步错误"));
-});
-
 function clearDesktopNoticeTimer(): void {
   if (desktopNoticeTimer !== undefined) {
     window.clearTimeout(desktopNoticeTimer);
@@ -2807,8 +2749,8 @@ function showInlineNotice(text: string): void {
 
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
-  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|不匹配|未写入|请重新|缺少|无效|过期|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
-  const delayMs = isErr ? 20000 : 2800;
+  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
+  const delayMs = isErr ? 5000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
@@ -2830,7 +2772,6 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
     lastDesktopNoticeText = cur;
     desktopNoticeHovering = false;
     scheduleDesktopNoticeDismiss(cur);
-    if (ERROR_NOTICE_RE.test(cur)) recordError(categorizeError(cur), cur);
   }
 }
 
@@ -2838,7 +2779,7 @@ function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   const rawText = state.notice?.trim();
   if (!rawText) return "";
   const text = tBackend(rawText);
-  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|不匹配|未写入|请重新|缺少|无效|过期|failed|error|denied|invalid|expired|timeout|forbidden/i.test(rawText);
+  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(rawText);
   return `
     <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}" role="status" aria-live="polite">
       <span class="wx-top-toast-dot" aria-hidden="true"></span>
@@ -3515,8 +3456,11 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
                </button>`
             : ""
         }
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("AI 交流群")}" type="button">
+        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
           ${ICON_COMMUNITY}
+        </button>
+        <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
+          ${ICON_SPONSOR}
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
@@ -5888,8 +5832,6 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     updateState.lastFailedAt = Date.now();
     if (!silent) {
       updateState.error = String(err);
-    recordError("更新", updateState.error);
-      recordError("更新", updateState.error);
     }
   } finally {
     updateState.checking = false;
@@ -5943,7 +5885,6 @@ async function runDownloadAndInstall(): Promise<void> {
     updateState.outcomeMessage = outcome.message;
   } catch (err) {
     updateState.error = String(err);
-    recordError("更新", updateState.error);
   } finally {
     updateState.installing = false;
     rerenderPreservingScroll();
@@ -5967,7 +5908,7 @@ function isModalCloseBlocked(m: ModalMode): boolean {
     return Boolean(m.saving);
   }
   if (m.kind === "settings") {
-    return Boolean(m.saving || m.bridgeSaving || m.imSaving || m.dispatchSaving);
+    return Boolean(m.saving || m.bridgeSaving || m.imSaving);
   }
   if (m.kind === "sync") {
     return Boolean(
@@ -6361,61 +6302,74 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "community") {
     const info = modal.data;
-    const qqQrSrc = info?.qrDataUrl || "";
-    const wechatQrSrc = info?.wechatQrDataUrl || "";
-    const groupNumber = info?.wechatId || "";
-    const telegramUrl = info?.telegramUrl || "";
-    const qrItems = [
-      qqQrSrc
-        ? `<div class="community-qr-item">
+    const qqQrSrc = info?.qrDataUrl || "/community-qr.jpg";
+    const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
+    const groupNumber = info?.wechatId || "1134249277";
+    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
+    const qrBody = modal.loading
+      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
+      : `
+        <div class="community-qr-grid">
+          <div class="community-qr-item">
             <div class="community-qr-label">${tHtml("QQ 交流群")}</div>
             <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ交流群二维码")}" class="community-qr-img" /></div>
-          </div>`
-        : "",
-      wechatQrSrc
-        ? `<div class="community-qr-item">
+          </div>
+          <div class="community-qr-item">
             <div class="community-qr-label">${tHtml("微信交流群")}</div>
             <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流群二维码")}" class="community-qr-img" /></div>
-          </div>`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("");
-    const qrBody = modal.loading
-      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取交流群信息…")}</span></div>`
-      : qrItems
-        ? `<div class="community-qr-grid">${qrItems}</div>`
-        : `<div class="community-qr-placeholder"><span>${tHtml("暂未配置交流群二维码")}</span></div>`;
+          </div>
+        </div>
+      `;
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card community-modal-card">
-          <div class="modal-title">${escapeHtml(t(info?.title || "AI 交流群"))}</div>
-          ${info?.subtitle ? `<div class="modal-desc">${escapeHtml(t(info.subtitle))}</div>` : ""}
+          <div class="modal-title">${escapeHtml(t(info?.title || "加入「叠号」AI交流群"))}</div>
+          <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
           <div class="community-qr-stage">${qrBody}</div>
-          ${info?.groupTip ? `<div class="community-tip-box">${escapeHtml(t(info.groupTip))}</div>` : ""}
-          ${
-            groupNumber
-              ? `<div class="community-wechat-row">
+          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。"))}</div>
+          <div class="community-wechat-row">
             <span>${tHtml("QQ 群号：")}<code>${escapeHtml(groupNumber)}</code></span>
             <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
-          </div>`
-              : ""
-          }
-          ${
-            telegramUrl
-              ? `<div class="community-wechat-row">
+          </div>
+          <div class="community-wechat-row">
             <span>${tHtml("Telegram 群组：")}</span>
             <button id="community-open-telegram-btn" class="btn mini-test-btn" data-telegram-url="${escapeHtml(telegramUrl)}" type="button">${tHtml("打开 Telegram 群")}</button>
             <button id="community-copy-telegram-btn" class="btn mini-test-btn" data-copy-telegram="${escapeHtml(telegramUrl)}" type="button">${tHtml("复制链接")}</button>
-          </div>`
-              : ""
-          }
+          </div>
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/santian2026/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "sponsor") {
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card sponsor-modal-card">
+          <div class="modal-title">${tHtml("Token 赞助")}</div>
+          <div class="modal-desc">${tHtml("如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕")}</div>
+          <div class="sponsor-qr-grid">
+            <div class="community-qr-item">
+              <div class="community-qr-label">${tHtml("微信支付")}</div>
+              <div class="community-qr-frame"><img src="/sponsor-wechat.jpg" alt="${tHtml("微信支付二维码")}" class="sponsor-qr-img" /></div>
+            </div>
+            <div class="community-qr-item">
+              <div class="community-qr-label">${tHtml("支付宝")}</div>
+              <div class="community-qr-frame"><img src="/sponsor-alipay.jpg" alt="${tHtml("支付宝二维码")}" class="sponsor-qr-img" /></div>
+            </div>
+            <div class="community-qr-item">
+              <div class="community-qr-label">${tHtml("币安支付")}</div>
+              <div class="community-qr-frame"><img src="/sponsor-binance.png" alt="${tHtml("币安支付二维码")}" class="sponsor-qr-img" /></div>
+            </div>
+          </div>
+          <div class="community-tip-box">${tHtml("开源免费、纯属自愿，感谢每一份支持！")}</div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
       </div>
@@ -6886,7 +6840,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "notifications", label: t("消息提醒") },
       ...(!isMobile ? [{ id: "integrations" as const, label: t("扩展与通道") }] : []),
       ...(supportsProxy || !isMobile ? [{ id: "network" as const, label: t("网络与诊断") }] : []),
-      { id: "errors", label: t("报错记录") },
     ];
     const requestedTab = modal.tab;
     const activeTab: SettingsTab = settingsTabs.some((tb) => tb.id === requestedTab)
@@ -7272,27 +7225,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("本页外观与毛玻璃选项即时生效并自动保存在本地；其余分页设置请点击右下角「保存」。")}</div>
     `;
 
-    const errorsTabHtml = `
-      <div class="setting-field">
-        <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("报错记录（登录 / 导入 / 派活 / 更新）")}</span>
-          <span>
-            <button id="error-log-copy-btn" class="btn mini-test-btn" type="button" ${errorLogEntries.length ? "" : "disabled"}>${tHtml("一键复制全部")}</button>
-            <button id="error-log-clear-btn" class="btn mini-test-btn" type="button" ${errorLogEntries.length ? "" : "disabled"}>${tHtml("清空")}</button>
-          </span>
-        </div>
-        <div class="modal-hint">${tHtml("报错发生时自动记录时间与原因，保存在本机。复制后可直接发给助手排查。")}</div>
-        ${errorLogEntries.length ? `
-        <div style="max-height:46vh;overflow:auto;display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-          ${errorLogEntries.map((e) => `
-          <div style="border:1px solid var(--border, #ddd);border-radius:8px;padding:8px 10px;">
-            <div style="font-size:12px;opacity:.75;">${escapeHtml(new Date(e.atMs).toLocaleString())} · ${escapeHtml(e.category)}</div>
-            <div style="margin-top:4px;word-break:break-word;">${escapeHtml(e.message)}</div>
-          </div>`).join("")}
-        </div>` : `<div class="modal-hint" style="margin-top:8px;">${tHtml(errorLogLoaded ? "暂无报错记录" : "加载中…")}</div>`}
-      </div>
-    `;
-
     const tabBodyHtml =
       activeTab === "appearance"
         ? appearanceTabHtml
@@ -7304,8 +7236,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ? integrationsTabHtml
         : activeTab === "network" && (supportsProxy || !isMobile)
         ? networkTabHtml
-        : activeTab === "errors"
-        ? errorsTabHtml
         : generalTabHtml;
 
     const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
@@ -7328,9 +7258,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("AI 交流群")}">
+                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}">
                     <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
                     <span>${tHtml("AI 交流群")}</span>
+                  </button>
+                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("微信支付 · 支付宝 · 币安支付")}">
+                    <span class="settings-nav-link-icon">${ICON_SPONSOR}</span>
+                    <span>${tHtml("Token 赞助")}</span>
                   </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
                     <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
@@ -9216,7 +9150,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const quickCmds: Array<{ label: string; tag: string; action: string }> = [
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
-      { label: t("AI 交流群"), tag: t("社区"), action: "open-community" },
+      { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
+      { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
     ];
     for (const qc of quickCmds) {
       if (!q || qc.label.toLowerCase().includes(q)) {
@@ -10255,7 +10190,15 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_COMMUNITY}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("问题反馈与交流")}</span>
+              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="sponsor-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SPONSOR}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("Token 赞助")}</span>
+              <span class="me-cell-sub">${tHtml("微信支付 · 支付宝 · 币安支付")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -14539,8 +14482,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openCommunityModal(false);
   });
 
+  document.querySelector("#sponsor-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    void setModal({ kind: "sponsor" });
+  });
+
   document.querySelector("#settings-community-btn")?.addEventListener("click", () => {
     void openCommunityModal(false);
+  });
+
+  document.querySelector("#settings-sponsor-btn")?.addEventListener("click", () => {
+    void setModal({ kind: "sponsor" });
   });
 
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
@@ -16074,12 +16026,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       bridgeSaving: false,
       bridgeMessage: null,
       imStatuses: [],
-      dispatchStatus: null,
-      dispatchStatusFailed: false,
-      dispatchDraft: null,
-      dispatchSaving: false,
-      dispatchClearConfirm: false,
-      dispatchMessage: null,
       imEditing: null,
       imSaving: false,
       imMessage: null,
@@ -16105,21 +16051,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
         })
         .catch(() => {});
-      invoke<DispatchBridgeStatus>("get_dispatch_status")
-        .then((st) => {
-          if (modal === openingModal && modal.kind === "settings") {
-            modal.dispatchStatus = st;
-            modal.dispatchStatusFailed = false;
-            render();
-          }
-        })
-        .catch(() => {
-          // 状态没拿到就标未知，不按启用开关假报运行；轮询会继续重试。
-          if (modal === openingModal && modal.kind === "settings" && !modal.dispatchStatus) {
-            modal.dispatchStatusFailed = true;
-            render();
-          }
-        });
       startImStatusPolling(openingModal);
     }
   };
@@ -16140,25 +16071,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!nextTab || modal.tab === nextTab) return;
       modal.tab = nextTab;
       modalInnerScrollTops[".settings-tab-body"] = 0;
-      if (nextTab === "errors") void loadErrorLog();
       render();
       const bodyEl = document.querySelector<HTMLElement>(".settings-tab-body");
       if (bodyEl) bodyEl.scrollTop = 0;
     });
-  });
-
-  document.querySelector("#error-log-copy-btn")?.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(formatErrorLogText());
-      showInlineNotice(t("报错记录已复制"));
-    } catch (err) {
-      showInlineNotice(String(err));
-    }
-  });
-  document.querySelector("#error-log-clear-btn")?.addEventListener("click", async () => {
-    errorLogEntries = [];
-    rerenderPreservingScroll();
-    await invoke("clear_error_log").catch(() => {});
   });
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
@@ -18776,8 +18692,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await invoke("open_external_url", { url: pageUrl });
     } catch (err) {
       updateState.error = String(err);
-    recordError("更新", updateState.error);
-      recordError("更新", updateState.error);
       rerenderPreservingScroll();
     }
   });
@@ -21058,21 +20972,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     } else if (currentModal.kind === "settings") {
       if (currentModal.saving || currentModal.pickingDownloadDirectory) return;
-      if (currentModal.dispatchSaving) {
-        currentModal.error = t("直调派活正在保存，请稍候再点保存");
-        render();
-        return;
-      }
-      // 页脚保存前先收拢派活草稿（DOM 现值优先，其次 stash），
-      // 避免 render 重建/保存后关窗把未点卡片保存的地址/口令/开关丢掉。
-      const dispatchDraft = collectDispatchDraft(currentModal);
-      if (dispatchDraft) currentModal.dispatchDraft = dispatchDraft;
-      const dispatchDirty = Boolean(
-        dispatchDraft &&
-          snapshot &&
-          !isMobilePlatform(snapshot.platform) &&
-          isDispatchDraftDirty(dispatchDraft, snapshot.settings.dispatchBridge)
-      );
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -21114,16 +21013,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             ? currentModal.downloadDirectory
             : undefined,
         });
-        if (saved && dispatchDirty && dispatchDraft) {
-          // 与卡片保存共用同一落盘路径；失败不关窗，草稿留在 dispatchDraft 待修正重试。
-          try {
-            await saveDispatchDraft(currentModal, dispatchDraft);
-            currentModal.dispatchMessage = t("已保存直调派活配置");
-          } catch (dispatchErr) {
-            currentModal.error = String(dispatchErr);
-            saved = false;
-          }
-        }
         if (saved && bridgeChanged) {
           try {
             const bridgeRes = await invoke<BrowserBridgeUpdateResponse>(
@@ -22003,6 +21892,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cycleThemeMode();
       } else if (act === "open-community") {
         await openCommunityModal(false);
+      } else if (act === "open-sponsor") {
+        await setModal({ kind: "sponsor" });
       } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
         const extCtx = buildDesktopExtensionContext(snapshot);
         for (const ext of getDesktopExtensions()) {
@@ -22311,7 +22202,6 @@ async function bootstrap(): Promise<void> {
     updateState.progress = evt;
     if (evt.stage === "error") {
       updateState.error = evt.message;
-      recordError("更新", evt.message);
     }
     if (modal.kind !== "update") {
       return;
@@ -22700,26 +22590,6 @@ function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings"
         }
       })
       .catch(() => {});
-    void invoke<DispatchBridgeStatus>("get_dispatch_status")
-      .then((st) => {
-        if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
-        const strip = (v: DispatchBridgeStatus | null | undefined) =>
-          JSON.stringify(v ? { ...v, lastPollAtMs: null } : null);
-        const wasFailed = Boolean(targetModal.dispatchStatusFailed);
-        targetModal.dispatchStatusFailed = false;
-        if (wasFailed || strip(st) !== strip(targetModal.dispatchStatus)) {
-          targetModal.dispatchStatus = st;
-          render();
-        }
-      })
-      .catch(() => {
-        // 还没有真实状态时标未知；已有真实状态则保留，不被一次轮询失败冲掉。
-        if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
-        if (!targetModal.dispatchStatus && !targetModal.dispatchStatusFailed) {
-          targetModal.dispatchStatusFailed = true;
-          render();
-        }
-      });
   }, 2000);
 }
 
@@ -22763,125 +22633,6 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     qqClientSecret: "",
     qqSandbox: false,
   };
-}
-
-// 三天直调派活草稿：tokenSet 是已保存状态、clearToken 是清口令意图，
-// 两者都不是输入框现值，stash/恢复/快照刷新时必须随草稿一起保留。
-function dispatchSavedConfig(
-  saved: DispatchBridgeConfig | null | undefined
-): DispatchBridgeConfig {
-  return {
-    enabled: Boolean(saved?.enabled),
-    serverUrl: saved?.serverUrl ?? "",
-    tokenSet: Boolean(saved?.tokenSet),
-    clearToken: false,
-    // 快照里的 token 已被后端掩码为空串，留空保存表示保留已存口令。
-    token: "",
-    pollIntervalSecs: saved?.pollIntervalSecs ?? 5,
-  };
-}
-
-function withDispatchSavedFlags(
-  draft: DispatchBridgeConfig,
-  saved: DispatchBridgeConfig | null | undefined
-): DispatchBridgeConfig {
-  const token = draft.token ?? "";
-  return {
-    enabled: Boolean(draft.enabled),
-    serverUrl: draft.serverUrl ?? "",
-    // 草稿 stash 时带上的 tokenSet 优先；旧草稿缺失时回落快照，不误报未保存。
-    tokenSet: draft.tokenSet ?? saved?.tokenSet ?? false,
-    // 清口令意图随草稿保留；填了新口令视为撤销清除。
-    clearToken: Boolean(draft.clearToken) && !token.trim(),
-    token,
-    pollIntervalSecs: draft.pollIntervalSecs ?? saved?.pollIntervalSecs ?? 5,
-  };
-}
-
-// 收拢当前派活草稿：派活小节在 DOM 里时读现值（并保全 flags），
-// 切到其它页签时用 stash 的草稿；从未触碰且不在 DOM 时返回 null。
-function collectDispatchDraft(
-  cur: Extract<ModalMode, { kind: "settings" }>
-): DispatchBridgeConfig | null {
-  const saved = snapshot?.settings.dispatchBridge;
-  const enabledEl = document.querySelector<HTMLInputElement>("#modal-dispatch-enabled-checkbox");
-  const urlEl = document.querySelector<HTMLInputElement>("#modal-dispatch-url-input");
-  const tokenEl = document.querySelector<HTMLInputElement>("#modal-dispatch-token-input");
-  const pollEl = document.querySelector<HTMLInputElement>("#modal-dispatch-poll-input");
-  if (!enabledEl && !urlEl && !tokenEl && !pollEl) {
-    return cur.dispatchDraft ? withDispatchSavedFlags(cur.dispatchDraft, saved) : null;
-  }
-  const base = cur.dispatchDraft
-    ? withDispatchSavedFlags(cur.dispatchDraft, saved)
-    : dispatchSavedConfig(saved);
-  const poll = Number.parseInt(pollEl?.value ?? "", 10);
-  const token = tokenEl ? tokenEl.value : base.token;
-  return {
-    enabled: enabledEl ? enabledEl.checked : base.enabled,
-    serverUrl: urlEl ? urlEl.value : base.serverUrl,
-    tokenSet: base.tokenSet,
-    clearToken: Boolean(base.clearToken) && !token.trim(),
-    token,
-    pollIntervalSecs: Number.isFinite(poll) ? poll : base.pollIntervalSecs,
-  };
-}
-
-function isDispatchDraftDirty(
-  draft: DispatchBridgeConfig,
-  saved: DispatchBridgeConfig | null | undefined
-): boolean {
-  const base = dispatchSavedConfig(saved);
-  const d = withDispatchSavedFlags(draft, saved);
-  const normUrl = (u: string) => u.trim().replace(/\/+$/, "");
-  const normPoll = (n: number) =>
-    Number.isFinite(n) ? Math.max(3, Math.min(60, Math.round(n))) : 5;
-  return (
-    d.enabled !== base.enabled ||
-    normUrl(d.serverUrl) !== normUrl(base.serverUrl) ||
-    normPoll(d.pollIntervalSecs) !== normPoll(base.pollIntervalSecs) ||
-    Boolean(d.token.trim()) ||
-    Boolean(d.clearToken)
-  );
-}
-
-// 保存成功后草稿回到已保存状态：优先用响应快照，
-// 快照缺派活配置时按本次保存结果推导，不把已消费的 clearToken/旧 tokenSet 带回。
-function dispatchDraftAfterSave(
-  sent: DispatchBridgeConfig,
-  resSnapshot: ManagerSnapshot | null | undefined
-): DispatchBridgeConfig {
-  const saved = resSnapshot?.settings.dispatchBridge;
-  if (saved) return dispatchSavedConfig(saved);
-  return {
-    enabled: sent.clearToken ? false : sent.enabled,
-    serverUrl: sent.serverUrl,
-    tokenSet: sent.clearToken ? false : Boolean(sent.token.trim()) || Boolean(sent.tokenSet),
-    clearToken: false,
-    token: "",
-    pollIntervalSecs: sent.pollIntervalSecs,
-  };
-}
-
-// 卡片保存/清口令/页脚保存共用落盘路径。失败时草稿（含 clearToken 意图）留在
-// cur.dispatchDraft，调用方负责报错且不关窗；本函数不 render。
-async function saveDispatchDraft(
-  cur: Extract<ModalMode, { kind: "settings" }>,
-  cfg: DispatchBridgeConfig
-): Promise<DispatchSaveResponse> {
-  cur.dispatchDraft = cfg;
-  cur.dispatchSaving = true;
-  cur.dispatchMessage = null;
-  cur.error = undefined;
-  try {
-    const res = await invoke<DispatchSaveResponse>("save_dispatch_config", { config: cfg });
-    snapshot = res.snapshot;
-    cur.dispatchStatus = res.status;
-    cur.dispatchStatusFailed = false;
-    cur.dispatchDraft = dispatchDraftAfterSave(cfg, res.snapshot);
-    return res;
-  } finally {
-    cur.dispatchSaving = false;
-  }
 }
 
 function renderImChannelsSettingsCard(
@@ -23109,73 +22860,6 @@ function renderImChannelsSettingsCard(
       })()
     : "";
 
-  // 草稿恢复时合并已保存 flags，快照刷新不冲掉 tokenSet/clearToken。
-  const dispatchCfg: DispatchBridgeConfig = m.dispatchDraft
-    ? withDispatchSavedFlags(m.dispatchDraft, state.settings.dispatchBridge)
-    : dispatchSavedConfig(state.settings.dispatchBridge);
-  const dispatchSt = m.dispatchStatus ?? null;
-  const dispatchSaving = saving || Boolean(m.dispatchSaving);
-  // 状态未加载/拿不到时显加载中/未知，绝不按启用开关假报正在运行/已连接；
-  // 只有真实状态（stateLabel/connected/running）才显运行类文案。
-  const dispatchStatusLabel = dispatchSt
-    ? dispatchSt.stateLabel ||
-      (dispatchSt.connected
-        ? t("已连接")
-        : dispatchSt.running
-          ? t("正在运行")
-          : t("状态未知"))
-    : m.dispatchStatusFailed
-      ? t("状态未知")
-      : t("加载中…");
-  const dispatchDirty = m.dispatchDraft
-    ? isDispatchDraftDirty(m.dispatchDraft, state.settings.dispatchBridge)
-    : false;
-  const dispatchHtml = `
-    <div class="im-channel-editor">
-      <div class="setting-field-head">
-        <strong>${tHtml("三天直调派活")}</strong>
-        <span class="shortcut-status-pill ${dispatchSt?.connected ? "ok" : dispatchSt?.lastError ? "err" : ""}" title="${escapeHtml(dispatchSt?.lastError ?? "")}">${escapeHtml(dispatchStatusLabel)}</span>
-      </div>
-      <div class="modal-hint">${tHtml("桌面端主动轮询自建派活服务器领取任务，本地执行后回传结果。不开入站端口，不启用电脑操控。桌面派活口令只许领任务/回传，不能建任务或读历史；与助手口令分开设置。")}</div>
-      <label class="setting-row" for="modal-dispatch-enabled-checkbox">
-        <span class="setting-label">${tHtml("启用直调派活")}</span>
-        <input id="modal-dispatch-enabled-checkbox" class="setting-checkbox" type="checkbox" ${dispatchCfg.enabled ? "checked" : ""} ${dispatchSaving ? "disabled" : ""} />
-      </label>
-      <label class="setting-row" for="modal-autostart-checkbox">
-        <span class="setting-label">${tHtml("开机自动启动（隐藏到托盘，派活随开机待命）")}</span>
-        <input id="modal-autostart-checkbox" class="setting-checkbox" type="checkbox" ${state.settings.autostartEnabled ? "checked" : ""} ${dispatchSaving ? "disabled" : ""} />
-      </label>
-      <div class="bridge-grid">
-        <div>
-          <label class="bridge-sub-label" for="modal-dispatch-url-input">${tHtml("派活服务器地址（https）")}</label>
-          <input id="modal-dispatch-url-input" class="modal-input" type="text" placeholder="https://…" value="${escapeHtml(dispatchCfg.serverUrl)}" ${dispatchSaving ? "disabled" : ""} />
-        </div>
-        <div>
-          <label class="bridge-sub-label" for="modal-dispatch-token-input">${tHtml("桌面派活口令（至少 24 位，与助手口令是不同一串）")}</label>
-          <input id="modal-dispatch-token-input" class="modal-input" type="password" autocomplete="off" placeholder="${dispatchCfg.clearToken ? tHtml("口令待清除，保存后生效") : dispatchCfg.tokenSet ? tHtml("已保存，留空不修改") : tHtml("填桌面派活口令")}" value="${escapeHtml(dispatchCfg.token)}" ${dispatchSaving ? "disabled" : ""} />
-        </div>
-      </div>
-      <div class="bridge-grid">
-        <div>
-          <label class="bridge-sub-label" for="modal-dispatch-poll-input">${tHtml("轮询间隔（秒，3–60）")}</label>
-          <input id="modal-dispatch-poll-input" class="modal-input" type="number" min="3" max="60" step="1" value="${dispatchCfg.pollIntervalSecs}" ${dispatchSaving ? "disabled" : ""} />
-        </div>
-        <div>
-          <label class="bridge-sub-label">${tHtml("已处理任务")}</label>
-          <div class="modal-hint">${dispatchSt ? dispatchSt.handledCount : "—"}</div>
-        </div>
-      </div>
-      ${dispatchSt?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(dispatchSt.lastError)}</div>` : ""}
-      ${m.dispatchMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.dispatchMessage)}</div>` : ""}
-      ${dispatchCfg.clearToken ? `<div class="modal-hint error-hint">${tHtml("桌面派活口令待清除：点「保存直调派活」或页脚「保存」后生效，点「撤销清除口令」可取消。")}</div>` : dispatchDirty ? `<div class="modal-hint">${tHtml("直调派活有未保存修改，点「保存直调派活」或页脚「保存」都会一并保存。")}</div>` : ""}
-      ${m.dispatchClearConfirm && dispatchCfg.tokenSet && !dispatchCfg.clearToken ? `<div class="modal-hint error-hint">${tHtml("确认清除桌面派活口令？清除后直调派活将停用，重新启用需再次填写口令。")}</div>` : ""}
-      <div class="bridge-actions-row">
-        <button id="modal-dispatch-save-btn" class="btn mini-test-btn primary" type="button" ${dispatchSaving ? "disabled" : ""}>${m.dispatchSaving ? t("保存中...") : t("保存直调派活")}</button>
-        ${dispatchCfg.clearToken ? `<button id="modal-dispatch-undo-clear-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("撤销清除口令")}</button>` : dispatchCfg.tokenSet ? (m.dispatchClearConfirm ? `<button id="modal-dispatch-clear-confirm-btn" class="btn mini-test-btn danger" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("确认清除口令")}</button><button id="modal-dispatch-clear-cancel-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("取消")}</button>` : `<button id="modal-dispatch-clear-token-btn" class="btn mini-test-btn" type="button" ${dispatchSaving ? "disabled" : ""}>${tHtml("清除桌面口令")}</button>`) : ""}
-      </div>
-    </div>
-  `;
-
   return `
     <div class="setting-field bridge-settings-card">
       <div class="setting-field-head">
@@ -23188,7 +22872,6 @@ function renderImChannelsSettingsCard(
       ${listHtml}
       ${editorHtml}
       ${m.imMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.imMessage)}</div>` : ""}
-      ${dispatchHtml}
     </div>
   `;
 }
@@ -23257,108 +22940,6 @@ function bindImChannelEvents(): void {
   });
   document.querySelector("#modal-im-add-qq-btn")?.addEventListener("click", () => {
     openEditorForKind("qq_bot");
-  });
-
-  const stashDispatchDraft = () => {
-    if (modal.kind !== "settings") return;
-    // collectDispatchDraft 保全 tokenSet/clearToken，stash 不丢已保存状态与清口令意图。
-    const draft = collectDispatchDraft(modal);
-    if (draft) modal.dispatchDraft = draft;
-  };
-  const runDispatchCardSave = (
-    cur: Extract<ModalMode, { kind: "settings" }>,
-    cfg: DispatchBridgeConfig,
-    okMsg: string
-  ) => {
-    cur.dispatchClearConfirm = false;
-    cur.dispatchDraft = cfg;
-    cur.dispatchSaving = true;
-    cur.dispatchMessage = null;
-    cur.error = undefined;
-    render();
-    void saveDispatchDraft(cur, cfg)
-      .then(() => {
-        if (modal === cur) cur.dispatchMessage = okMsg;
-      })
-      .catch((err) => {
-        // 失败保留草稿（含 clearToken 意图），可改后重试或撤销清除。
-        if (modal === cur) cur.error = String(err);
-      })
-      .finally(() => {
-        if (modal === cur) render();
-      });
-  };
-  for (const sel of [
-    "#modal-dispatch-enabled-checkbox",
-    "#modal-dispatch-url-input",
-    "#modal-dispatch-token-input",
-    "#modal-dispatch-poll-input",
-  ]) {
-    document.querySelector(sel)?.addEventListener("input", stashDispatchDraft);
-    document.querySelector(sel)?.addEventListener("change", stashDispatchDraft);
-  }
-  // 清除口令先弹确认：第一下只进入确认态，取消不清除，确认才落盘。
-  document.querySelector("#modal-dispatch-clear-token-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings" || modal.dispatchSaving) return;
-    stashDispatchDraft();
-    modal.dispatchClearConfirm = true;
-    render();
-  });
-  document.querySelector("#modal-dispatch-clear-cancel-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings" || modal.dispatchSaving) return;
-    modal.dispatchClearConfirm = false;
-    render();
-  });
-  document.querySelector("#modal-dispatch-undo-clear-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings" || modal.dispatchSaving) return;
-    const draft = collectDispatchDraft(modal);
-    if (draft) {
-      draft.clearToken = false;
-      modal.dispatchDraft = draft;
-    }
-    modal.dispatchClearConfirm = false;
-    modal.dispatchMessage = t("已撤销清除桌面派活口令");
-    render();
-  });
-  document.querySelector("#modal-dispatch-clear-confirm-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
-    const cur = modal;
-    const cfg = collectDispatchDraft(cur);
-    if (!cfg) return;
-    // Explicit clear: backend drops stored token and disables dispatch.
-    cfg.clearToken = true;
-    cfg.token = "";
-    cfg.enabled = false;
-    runDispatchCardSave(cur, cfg, t("已清除桌面派活口令并停用直调派活"));
-  });
-  document.querySelector("#modal-dispatch-save-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings" || !snapshot || modal.dispatchSaving) return;
-    const cur = modal;
-    const cfg = collectDispatchDraft(cur);
-    if (!cfg) return;
-    runDispatchCardSave(cur, cfg, t("已保存直调派活配置"));
-  });
-
-  document.querySelector<HTMLInputElement>("#modal-autostart-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "settings" || !snapshot) return;
-    const cur = modal;
-    const enabled = (ev.currentTarget as HTMLInputElement).checked;
-    void invoke<boolean>("set_autostart_enabled", { enabled })
-      .then((actual) => {
-        if (snapshot) snapshot.settings.autostartEnabled = actual;
-        if (modal === cur) {
-          cur.dispatchMessage = actual
-            ? t("已开启开机自动启动（隐藏到托盘）")
-            : t("已关闭开机自动启动");
-          render();
-        }
-      })
-      .catch((err) => {
-        if (modal === cur) {
-          cur.error = String(err);
-          render(); // revert checkbox to stored intent
-        }
-      });
   });
 
   document.querySelectorAll<HTMLElement>("[data-im-edit-id]").forEach((btn) => {

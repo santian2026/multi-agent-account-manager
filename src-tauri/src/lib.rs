@@ -5,9 +5,6 @@ mod extensions;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
-mod dispatch_bridge;
-mod error_log;
-#[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
@@ -716,7 +713,7 @@ async fn pick_download_directory(
     let mut dialog = app.dialog().file().set_parent(&webview.window());
     if let Some(directory) = current_directory
       .filter(|path| path.is_absolute() && path.is_dir())
-      .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("downloads")))
+      .or_else(|| app.path().download_dir().ok())
     {
       dialog = dialog.set_directory(directory);
     }
@@ -1050,28 +1047,6 @@ async fn resolve_uuid_conflict(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   mgr.resolve_uuid_conflict(&keep_provider_id, &uuid).await
-}
-
-#[tauri::command]
-fn get_error_log(app: AppHandle) -> Vec<error_log::ErrorLogEntry> {
-  match app.path().app_data_dir() {
-    Ok(dir) => error_log::read(&dir, 300),
-    Err(_) => Vec::new(),
-  }
-}
-
-#[tauri::command]
-fn record_error_log(app: AppHandle, category: String, message: String) {
-  if let Ok(dir) = app.path().app_data_dir() {
-    error_log::append(&dir, &category, &message);
-  }
-}
-
-#[tauri::command]
-fn clear_error_log(app: AppHandle) {
-  if let Ok(dir) = app.path().app_data_dir() {
-    error_log::clear(&dir);
-  }
 }
 
 #[tauri::command]
@@ -1845,117 +1820,6 @@ async fn delete_im_channel(
   {
     let _ = (app, mgr, channel_id);
     Err("外部消息通道仅支持桌面端".to_string())
-  }
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DispatchSaveResponse {
-  snapshot: ManagerSnapshot,
-  status: storage::DispatchBridgeStatus,
-}
-
-#[tauri::command]
-async fn get_dispatch_status(
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-) -> Result<storage::DispatchBridgeStatus, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以查看直调派活状态".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    Ok(mgr.get_dispatch_status().await)
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = mgr;
-    Err("直调派活仅支持桌面端".to_string())
-  }
-}
-
-#[tauri::command]
-async fn save_dispatch_config(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  config: storage::DispatchBridgeConfig,
-) -> Result<DispatchSaveResponse, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以保存直调派活配置".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    let (snapshot, status) = mgr.save_dispatch_config(&app, config).await?;
-    Ok(DispatchSaveResponse { snapshot, status })
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, config);
-    Err("直调派活仅支持桌面端".to_string())
-  }
-}
-
-/// 开机自启：Rust 侧驱动 tauri-plugin-autostart（Windows 写 HKCU Run，
-/// currentUser 免管理员，启动参数 --hidden 隐藏到托盘），不引 JS 包。
-/// 返回系统注册的实际状态。
-#[tauri::command]
-async fn get_autostart_enabled(
-  app: AppHandle,
-  webview: tauri::Webview,
-) -> Result<bool, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以查看开机自启状态".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    use tauri_plugin_autostart::ManagerExt;
-    app
-      .autolaunch()
-      .is_enabled()
-      .map_err(|e| format!("读取开机自启状态失败: {e}"))
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = app;
-    Err("开机自启仅支持桌面端".to_string())
-  }
-}
-
-#[tauri::command]
-async fn set_autostart_enabled(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  enabled: bool,
-) -> Result<bool, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以修改开机自启".to_string());
-  }
-  #[cfg(desktop)]
-  {
-    use tauri_plugin_autostart::ManagerExt;
-    let manager = app.autolaunch();
-    if enabled {
-      manager
-        .enable()
-        .map_err(|e| format!("启用开机自启失败: {e}"))?;
-    } else {
-      manager
-        .disable()
-        .map_err(|e| format!("关闭开机自启失败: {e}"))?;
-    }
-    // Persist intent only after the OS registration succeeded; startup
-    // reconcile rewrites the registration from this intent every boot.
-    mgr.set_autostart_intent(enabled).await?;
-    manager
-      .is_enabled()
-      .map_err(|e| format!("读取开机自启状态失败: {e}"))
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, enabled);
-    Err("开机自启仅支持桌面端".to_string())
   }
 }
 
@@ -2957,7 +2821,7 @@ async fn window_control(
 }
 
 #[cfg(desktop)]
-fn legacy_app_data_dir() -> Option<std::path::PathBuf> {
+fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
   #[cfg(target_os = "macos")]
   {
     return std::env::var_os("HOME").map(|home| {
@@ -3001,20 +2865,10 @@ fn try_forward_cue_callback_from_cli() -> bool {
   let Some(raw_url) = callback_url else {
     return false;
   };
-  // Portable layout first (<exe>/app-data), legacy %APPDATA% as fallback.
-  let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-  if let Ok(exe) = std::env::current_exe() {
-    if let Some(dir) = exe.parent() {
-      candidates.push(dir.join("app-data"));
-    }
-  }
-  if let Some(legacy) = legacy_app_data_dir() {
-    candidates.push(legacy);
-  }
-  let Some(port_raw) = candidates
-    .iter()
-    .find_map(|d| std::fs::read_to_string(d.join("cue-callback-port")).ok())
-  else {
+  let Some(app_data_dir) = resolve_default_app_data_dir() else {
+    return true;
+  };
+  let Ok(port_raw) = std::fs::read_to_string(app_data_dir.join("cue-callback-port")) else {
     return true;
   };
   let Ok(port) = port_raw.trim().parse::<u16>() else {
@@ -3033,489 +2887,6 @@ fn try_forward_cue_callback_from_cli() -> bool {
   true
 }
 
-/// One-time migration: portable <exe>/app-data has no account store yet
-/// but the legacy per-user app-data dir does -> copy it over (legacy
-/// kept intact).
-///
-/// "Has a store" means any sentinel file (accounts.db / accounts.json /
-/// accounts.json.bak) exists, on either side. The copy lands via a
-/// staging directory that is validated (file count, sizes, JSON/SQLite
-/// parseability) before anything is moved into place, and the account
-/// files land last with rollback on failure, so a partial migration
-/// can never seal the legacy data out. On failure a marker file is
-/// left behind: storage then refuses to create a fresh empty store,
-/// surfaces the error, and the next launch retries. Err is returned
-/// only when even the marker cannot be written, in which case startup
-/// must abort rather than create an empty store over the legacy data.
-#[cfg(desktop)]
-fn migrate_legacy_app_data(app_data_dir: &std::path::Path) -> Result<(), String> {
-  let marker = app_data_dir.join(storage::PORTABLE_MIGRATION_FAILED_MARKER);
-  let incomplete = app_data_dir.join(storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
-  let clear_marker = |marker: &std::path::Path| {
-    if marker.try_exists().unwrap_or(false) {
-      if let Err(err) = std::fs::remove_file(marker) {
-        eprintln!(
-          "[portable] failed to clear migration marker {}: {err}",
-          marker.display()
-        );
-      }
-    }
-  };
-  let legacy = legacy_app_data_dir();
-  let same_dir = legacy.as_ref().is_some_and(|legacy| {
-    legacy == app_data_dir
-      || matches!(
-        (
-          std::fs::canonicalize(legacy),
-          std::fs::canonicalize(app_data_dir)
-        ),
-        (Ok(a), Ok(b)) if a == b
-      )
-  });
-  // A surviving incomplete marker means a previous landing was cut short
-  // and the portable dir may hold a partial account group. A partial
-  // sentinel set must not seal the legacy data out: remove exactly the
-  // listed group files and fall through to a fresh migration. If legacy
-  // is gone (or is this same dir) the partial set is the only copy left,
-  // so keep it and just clear the marker. Cleanup failure aborts startup
-  // rather than opening a partial store while legacy is still intact.
-  if incomplete.try_exists().unwrap_or(true) {
-    let legacy_intact = !same_dir
-      && legacy
-        .as_ref()
-        .is_some_and(|legacy| storage::has_account_store_data(legacy));
-    if legacy_intact {
-      cleanup_incomplete_migration(app_data_dir, &incomplete)?;
-    } else {
-      clear_marker(&incomplete);
-      clear_marker(&marker);
-      return Ok(());
-    }
-  } else if storage::has_account_store_data(app_data_dir) {
-    clear_marker(&marker);
-    return Ok(());
-  }
-  let Some(legacy) = legacy else {
-    clear_marker(&marker);
-    return Ok(());
-  };
-  if same_dir || !storage::has_account_store_data(&legacy) {
-    clear_marker(&marker);
-    return Ok(());
-  }
-  match migrate_legacy_tree(&legacy, app_data_dir) {
-    Ok(()) => {
-      clear_marker(&marker);
-      eprintln!("[portable] migrated legacy app data from {}", legacy.display());
-      Ok(())
-    }
-    Err(err) => {
-      eprintln!("[portable] legacy migration failed: {err}");
-      std::fs::create_dir_all(app_data_dir)
-        .and_then(|()| {
-          std::fs::write(
-            &marker,
-            format!("旧数据目录 {} 迁移失败：{err}", legacy.display()),
-          )
-        })
-        .map_err(|marker_err| {
-          format!(
-            "旧数据迁移失败且无法记录失败标记，已停止启动以免创建空库封死旧数据。迁移错误：{err}；标记写入错误：{marker_err}"
-          )
-        })
-    }
-  }
-}
-
-/// Top-level legacy entries that must not be migrated: our own failure
-/// marker, a stale cue-callback port file, the SQLite shared-memory
-/// sidecar (rebuilt on open; a stale copy can corrupt WAL recovery),
-/// leftover staging dirs, and incomplete atomic-write temp files.
-#[cfg(desktop)]
-fn should_skip_legacy_entry(name: &std::ffi::OsStr) -> bool {
-  let Some(name) = name.to_str() else {
-    return false;
-  };
-  name == storage::PORTABLE_MIGRATION_FAILED_MARKER
-    || name == storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER
-    || name == "cue-callback-port"
-    || name == "accounts.db-shm"
-    || name.starts_with(".migrate-staging-")
-    || name.starts_with(".accounts.json.tmp.")
-}
-
-/// Files that must land (or roll back) as one group, last: the account
-/// store sentinels plus the SQLite WAL/journal sidecars that belong to
-/// accounts.db. Landing any sentinel alone would stop future migration
-/// retries, so a failure while landing this group removes the group
-/// files already moved.
-#[cfg(desktop)]
-fn is_account_group_file(rel: &std::path::Path) -> bool {
-  if !rel.parent().is_some_and(|parent| parent.as_os_str().is_empty()) {
-    return false;
-  }
-  matches!(
-    rel.file_name().and_then(|name| name.to_str()),
-    Some(
-      "accounts.db"
-        | "accounts.json"
-        | "accounts.json.bak"
-        | "accounts.db-wal"
-        | "accounts.db-journal"
-    )
-  )
-}
-
-/// Account-group file names allowed in the incomplete marker. Anything
-/// else in the marker means it was not written by us (or is corrupt):
-/// cleanup refuses rather than deleting unlisted files.
-#[cfg(desktop)]
-const ACCOUNT_GROUP_FILE_NAMES: [&str; 5] = [
-  "accounts.db",
-  "accounts.json",
-  "accounts.json.bak",
-  "accounts.db-wal",
-  "accounts.db-journal",
-];
-
-/// Write the incomplete marker (account-group files about to land, one
-/// `name<TAB>size` per line) and fsync it before anything lands, so a
-/// power loss mid-landing leaves evidence of exactly which files may be
-/// partial. create_new: a pre-existing marker means an earlier landing
-/// was never cleaned up, and landing over it could mix two partial sets.
-#[cfg(desktop)]
-fn write_incomplete_marker(
-  app_data_dir: &std::path::Path,
-  manifest: &std::collections::BTreeMap<std::path::PathBuf, u64>,
-) -> Result<std::path::PathBuf, String> {
-  use std::io::Write;
-  let marker = app_data_dir.join(storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
-  let mut body = String::new();
-  for (rel, size) in manifest {
-    if is_account_group_file(rel) {
-      body.push_str(&format!("{}\t{size}\n", rel.display()));
-    }
-  }
-  let mut file = std::fs::OpenOptions::new()
-    .write(true)
-    .create_new(true)
-    .open(&marker)
-    .map_err(|err| format!("写入迁移未完成标记 {} 失败：{err}", marker.display()))?;
-  file
-    .write_all(body.as_bytes())
-    .and_then(|()| file.sync_all())
-    .map_err(|err| format!("写入迁移未完成标记 {} 失败：{err}", marker.display()))?;
-  Ok(marker)
-}
-
-/// Remove the partial account group listed in the incomplete marker,
-/// then the marker itself, so migration can retry from intact legacy.
-/// Only allowlisted top-level names are ever removed.
-#[cfg(desktop)]
-fn cleanup_incomplete_migration(
-  app_data_dir: &std::path::Path,
-  incomplete: &std::path::Path,
-) -> Result<(), String> {
-  let body = std::fs::read_to_string(incomplete).map_err(|err| {
-    format!(
-      "读取迁移未完成标记 {} 失败，已停止启动以免打开半套账号数据（旧数据仍完整）：{err}",
-      incomplete.display()
-    )
-  })?;
-  for line in body.lines() {
-    let name = line.split('\t').next().unwrap_or_default();
-    if name.is_empty() {
-      continue;
-    }
-    if !ACCOUNT_GROUP_FILE_NAMES.contains(&name) {
-      return Err(format!(
-        "迁移未完成标记 {} 内容异常（{name}），已停止启动以免误删文件（旧数据仍完整）",
-        incomplete.display()
-      ));
-    }
-    match std::fs::remove_file(app_data_dir.join(name)) {
-      Ok(()) => {}
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-      Err(err) => {
-        return Err(format!(
-          "清理半套迁移文件 {name} 失败，已停止启动以免打开半套账号数据（旧数据仍完整）：{err}"
-        ));
-      }
-    }
-  }
-  std::fs::remove_file(incomplete).map_err(|err| {
-    format!(
-      "清除迁移未完成标记 {} 失败，已停止启动（旧数据仍完整）：{err}",
-      incomplete.display()
-    )
-  })?;
-  eprintln!("[portable] cleaned partial migration landing; retrying from legacy");
-  Ok(())
-}
-
-#[cfg(desktop)]
-fn copy_legacy_tree(
-  src: &std::path::Path,
-  dst: &std::path::Path,
-  rel: &std::path::Path,
-  manifest: &mut std::collections::BTreeMap<std::path::PathBuf, u64>,
-) -> Result<(), String> {
-  std::fs::create_dir_all(dst)
-    .map_err(|err| format!("创建迁移暂存目录 {} 失败：{err}", dst.display()))?;
-  let entries = std::fs::read_dir(src)
-    .map_err(|err| format!("读取旧数据目录 {} 失败：{err}", src.display()))?;
-  for entry in entries {
-    let entry = entry.map_err(|err| format!("读取旧数据目录条目失败：{err}"))?;
-    let name = entry.file_name();
-    if rel.as_os_str().is_empty() && should_skip_legacy_entry(&name) {
-      continue;
-    }
-    let child_rel = rel.join(&name);
-    let file_type = entry
-      .file_type()
-      .map_err(|err| format!("读取旧数据文件 {} 类型失败：{err}", child_rel.display()))?;
-    let target = dst.join(&name);
-    if file_type.is_dir() {
-      copy_legacy_tree(&entry.path(), &target, &child_rel, manifest)?;
-    } else if file_type.is_file() || file_type.is_symlink() {
-      // fs::copy follows symlinks; a dangling link errors out and the
-      // whole migration fails before anything lands.
-      let copied = std::fs::copy(entry.path(), &target)
-        .map_err(|err| format!("复制旧数据文件 {} 失败：{err}", child_rel.display()))?;
-      let expected = std::fs::metadata(entry.path())
-        .map_err(|err| format!("读取旧数据文件 {} 大小失败：{err}", child_rel.display()))?
-        .len();
-      if copied != expected {
-        return Err(format!(
-          "复制旧数据文件 {} 不完整：应为 {expected} 字节，实际 {copied} 字节",
-          child_rel.display()
-        ));
-      }
-      manifest.insert(child_rel, expected);
-    } else {
-      return Err(format!(
-        "旧数据包含不支持的文件类型：{}",
-        child_rel.display()
-      ));
-    }
-  }
-  Ok(())
-}
-
-#[cfg(desktop)]
-fn collect_staged_files(
-  dir: &std::path::Path,
-  rel: &std::path::Path,
-  staged: &mut std::collections::BTreeMap<std::path::PathBuf, u64>,
-) -> Result<(), String> {
-  let entries = std::fs::read_dir(dir)
-    .map_err(|err| format!("读取迁移暂存目录 {} 失败：{err}", dir.display()))?;
-  for entry in entries {
-    let entry = entry.map_err(|err| format!("读取迁移暂存目录条目失败：{err}"))?;
-    let child_rel = rel.join(entry.file_name());
-    let file_type = entry
-      .file_type()
-      .map_err(|err| format!("读取暂存文件 {} 类型失败：{err}", child_rel.display()))?;
-    if file_type.is_dir() {
-      collect_staged_files(&entry.path(), &child_rel, staged)?;
-    } else {
-      let size = entry
-        .metadata()
-        .map_err(|err| format!("读取暂存文件 {} 大小失败：{err}", child_rel.display()))?
-        .len();
-      staged.insert(child_rel, size);
-    }
-  }
-  Ok(())
-}
-
-/// Validate the staging copy before landing: identical file count and
-/// sizes versus the source manifest, at least one account sentinel
-/// present as a regular file, JSON stores parse as objects, and
-/// accounts.db carries the SQLite header. Any failure aborts the
-/// migration with nothing landed.
-#[cfg(desktop)]
-fn validate_migration_staging(
-  staging: &std::path::Path,
-  manifest: &std::collections::BTreeMap<std::path::PathBuf, u64>,
-) -> Result<(), String> {
-  if manifest.is_empty() {
-    return Err("旧数据目录没有可迁移文件，已取消迁移".to_string());
-  }
-  if !storage::ACCOUNT_STORE_SENTINELS
-    .iter()
-    .any(|name| manifest.contains_key(std::path::Path::new(name)))
-  {
-    return Err("旧数据目录缺少账号数据文件（accounts.db/accounts.json/accounts.json.bak），已取消迁移".to_string());
-  }
-  let mut staged = std::collections::BTreeMap::new();
-  collect_staged_files(staging, std::path::Path::new(""), &mut staged)?;
-  if staged != *manifest {
-    return Err(format!(
-      "迁移暂存校验失败：文件清单不一致（源 {} 个文件，暂存 {} 个）",
-      manifest.len(),
-      staged.len()
-    ));
-  }
-  for name in ["accounts.json", "accounts.json.bak"] {
-    if manifest.contains_key(std::path::Path::new(name)) {
-      let bytes = std::fs::read(staging.join(name))
-        .map_err(|err| format!("读取暂存文件 {name} 失败：{err}"))?;
-      let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|err| format!("旧数据 {name} 不是可解析的 JSON，已取消迁移：{err}"))?;
-      if !value.is_object() {
-        return Err(format!("旧数据 {name} 根节点不是对象，已取消迁移"));
-      }
-      // Without accounts.db, accounts.json is the store that will be
-      // imported on first open; require the shape read_legacy demands
-      // so a semantically broken file fails here, while retry is
-      // still possible, instead of landing as a sealing sentinel.
-      if name == "accounts.json"
-        && !manifest.contains_key(std::path::Path::new("accounts.db"))
-        && !value.get("accounts").is_some_and(|accounts| accounts.is_array())
-      {
-        return Err(
-          "旧数据 accounts.json 缺少 accounts 数组，已取消迁移".to_string(),
-        );
-      }
-    }
-  }
-  if let Some(&size) = manifest.get(std::path::Path::new("accounts.db")) {
-    if size > 0 {
-      use std::io::Read;
-      let mut header = [0u8; 16];
-      std::fs::File::open(staging.join("accounts.db"))
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|err| format!("旧数据 accounts.db 过短或不可读，已取消迁移：{err}"))?;
-      if &header != b"SQLite format 3\0" {
-        return Err("旧数据 accounts.db 不是 SQLite 数据库文件，已取消迁移".to_string());
-      }
-    }
-  }
-  Ok(())
-}
-
-/// Move the validated staging copy into place. Non-account files land
-/// first (existing portable copies are kept), the account group lands
-/// last and is rolled back as a group on any failure, so the portable
-/// dir never ends up with a partial sentinel set sealing out a retry.
-#[cfg(desktop)]
-fn land_migration_staging(
-  staging: &std::path::Path,
-  app_data_dir: &std::path::Path,
-  manifest: &std::collections::BTreeMap<std::path::PathBuf, u64>,
-) -> Result<(), String> {
-  if storage::has_account_store_data(app_data_dir) {
-    eprintln!("[portable] portable data appeared during migration; skipping landing");
-    return Ok(());
-  }
-  // Incomplete marker first (fsynced): if landing is cut short, the next
-  // launch recognises the partial account group and retries from legacy
-  // instead of treating a lone sentinel as a complete store.
-  let incomplete = write_incomplete_marker(app_data_dir, manifest)?;
-  let mut landed_account: Vec<std::path::PathBuf> = Vec::new();
-  let result = (|| -> Result<(), String> {
-    for account_pass in [false, true] {
-      if account_pass && storage::has_account_store_data(app_data_dir) {
-        return Err("便携目录在迁移期间出现了账号数据，已取消落位以免覆盖".to_string());
-      }
-      for rel in manifest.keys() {
-        if is_account_group_file(rel) != account_pass {
-          continue;
-        }
-        let target = app_data_dir.join(rel);
-        match target.try_exists() {
-          Ok(true) if account_pass => {
-            return Err(format!(
-              "便携目录已存在 {}，已取消迁移落位以免覆盖",
-              rel.display()
-            ));
-          }
-          Ok(true) => continue,
-          Ok(false) => {}
-          Err(err) => {
-            return Err(format!(
-              "检查便携目录文件 {} 失败：{err}",
-              rel.display()
-            ));
-          }
-        }
-        if let Some(parent) = target.parent() {
-          std::fs::create_dir_all(parent).map_err(|err| {
-            format!("创建便携数据目录 {} 失败：{err}", parent.display())
-          })?;
-        }
-        std::fs::rename(staging.join(rel), &target)
-          .map_err(|err| format!("迁移落位 {} 失败：{err}", rel.display()))?;
-        if account_pass {
-          landed_account.push(target);
-        }
-      }
-    }
-    Ok(())
-  })();
-  if let Err(err) = result {
-    // Roll the account group back; the incomplete marker is cleared only
-    // if every landed group file is actually gone. If rollback itself
-    // fails, the marker stays so the next launch cleans up and retries.
-    let mut rolled_back = true;
-    for path in &landed_account {
-      match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(remove_err) if remove_err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => rolled_back = false,
-      }
-    }
-    if rolled_back {
-      let _ = std::fs::remove_file(&incomplete);
-    }
-    return Err(err);
-  }
-  // Whole group landed: clear the marker. Failure to clear is not fatal
-  // here (data is complete); the next launch would clean the listed
-  // files and re-migrate from the still-intact legacy copy.
-  if let Err(err) = std::fs::remove_file(&incomplete) {
-    eprintln!(
-      "[portable] migration landed but failed to clear incomplete marker {}: {err}",
-      incomplete.display()
-    );
-  }
-  Ok(())
-}
-
-#[cfg(desktop)]
-fn migrate_legacy_tree(
-  legacy: &std::path::Path,
-  app_data_dir: &std::path::Path,
-) -> Result<(), String> {
-  std::fs::create_dir_all(app_data_dir).map_err(|err| {
-    format!("创建便携数据目录 {} 失败：{err}", app_data_dir.display())
-  })?;
-  let staging_name = format!(
-    ".migrate-staging-{}-{}",
-    std::process::id(),
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map(|duration| duration.as_nanos())
-      .unwrap_or(0)
-  );
-  let staging = app_data_dir.join(&staging_name);
-  struct StagingGuard(std::path::PathBuf);
-  impl Drop for StagingGuard {
-    fn drop(&mut self) {
-      let _ = std::fs::remove_dir_all(&self.0);
-    }
-  }
-  let _staging_guard = StagingGuard(staging.clone());
-  std::fs::create_dir_all(&staging).map_err(|err| {
-    format!("创建迁移暂存目录 {} 失败：{err}", staging.display())
-  })?;
-  let mut manifest = std::collections::BTreeMap::new();
-  copy_legacy_tree(legacy, &staging, std::path::Path::new(""), &mut manifest)?;
-  validate_migration_staging(&staging, &manifest)?;
-  land_migration_staging(&staging, app_data_dir, &manifest)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   #[cfg(desktop)]
@@ -3526,11 +2897,7 @@ pub fn run() {
   let builder = tauri::Builder::default();
 
   #[cfg(desktop)]
-  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-    // Autostart relaunch (--hidden) while already running: stay in tray.
-    if args.iter().any(|a| a == "--hidden") {
-      return;
-    }
+  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
     if let Some(win) = app.get_window("main") {
       let _ = win.unminimize();
       let _ = win.show();
@@ -3543,11 +2910,7 @@ pub fn run() {
   #[cfg(desktop)]
   let builder = builder
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-    .plugin(tauri_plugin_dialog::init())
-    .plugin(tauri_plugin_autostart::init(
-      tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-      Some(vec!["--hidden"]),
-    ));
+    .plugin(tauri_plugin_dialog::init());
 
   #[cfg(mobile)]
   let builder = builder.plugin(platform::mobile::init());
@@ -3557,41 +2920,7 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
-      #[cfg(desktop)]
-      migrate_legacy_app_data(&app_data_dir)
-        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
-      #[cfg(desktop)]
-      dispatch_bridge::init_boot_state(&app_data_dir);
-      // Migration failed and is pending retry: settings are defaults,
-      // not the user's, so nothing may act on them (see below).
-      #[cfg(desktop)]
-      let migration_pending = !storage::has_account_store_data(&app_data_dir)
-        && !matches!(
-          app_data_dir
-            .join(storage::PORTABLE_MIGRATION_FAILED_MARKER)
-            .try_exists(),
-          Ok(false)
-        );
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
-      #[cfg(desktop)]
-      if migration_pending {
-        // Stored autostart intent is still in the legacy data; the
-        // default (false) must not unregister OS autostart.
-        eprintln!("[autostart] reconcile skipped: legacy migration pending");
-      } else {
-        // Reconcile OS autostart registration with stored intent on every
-        // boot: rewrites the exe path (portable dir may have moved).
-        use tauri_plugin_autostart::ManagerExt;
-        let manager = app.handle().autolaunch();
-        let res = if session_mgr.autostart_intent() {
-          manager.enable()
-        } else {
-          manager.disable()
-        };
-        if let Err(e) = res {
-          eprintln!("[autostart] reconcile failed: {e}");
-        }
-      }
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -3616,7 +2945,6 @@ pub fn run() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
             "tray_quit" => {
               QUIT_REQUESTED.store(true, Ordering::SeqCst);
-              dispatch_bridge::mark_pending_exit_reason("user_quit");
               app_handle.exit(0);
             }
             _ => {}
@@ -3638,12 +2966,10 @@ pub fn run() {
         });
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
-        let start_hidden = std::env::args().any(|a| a == "--hidden");
         let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
           .inner_size(1240.0, 800.0)
-          .min_inner_size(760.0, 520.0)
-          .visible(!start_hidden);
+          .min_inner_size(760.0, 520.0);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -3854,9 +3180,6 @@ pub fn run() {
       open_official_site,
       resolve_uuid_conflict,
       dismiss_notice,
-      get_error_log,
-      record_error_log,
-      clear_error_log,
       trigger_quota_sync,
       update_app_settings,
       test_reply_notification,
@@ -3939,10 +3262,6 @@ pub fn run() {
       get_im_channel_statuses,
       save_im_channel,
       delete_im_channel,
-      get_dispatch_status,
-      save_dispatch_config,
-      get_autostart_enabled,
-      set_autostart_enabled,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
     ])
@@ -3950,10 +3269,6 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
-        #[cfg(desktop)]
-        if let Ok(dir) = app_handle.path().app_data_dir() {
-          dispatch_bridge::write_exit_marker(&dir);
-        }
         extensions::on_app_exit();
         singbox_sidecar::shutdown_all();
       }
@@ -3978,151 +3293,4 @@ pub fn run() {
       #[cfg(all(not(target_os = "macos"), not(mobile)))]
       let _ = app_handle;
     });
-}
-
-#[cfg(all(test, desktop))]
-mod portable_migration_tests {
-  use super::{
-    cleanup_incomplete_migration, is_account_group_file, migrate_legacy_tree,
-    should_skip_legacy_entry,
-  };
-  use std::path::{Path, PathBuf};
-
-  struct TempDir(PathBuf);
-
-  impl TempDir {
-    fn new(prefix: &str) -> Self {
-      let path = std::env::temp_dir().join(format!(
-        "diehao-portable-{prefix}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-          .duration_since(std::time::UNIX_EPOCH)
-          .map(|duration| duration.as_nanos())
-          .unwrap_or(0)
-      ));
-      std::fs::create_dir_all(&path).unwrap();
-      Self(path)
-    }
-  }
-
-  impl Drop for TempDir {
-    fn drop(&mut self) {
-      let _ = std::fs::remove_dir_all(&self.0);
-    }
-  }
-
-  #[test]
-  fn sentinel_group_and_skip_rules() {
-    for name in [
-      "accounts.db",
-      "accounts.json",
-      "accounts.json.bak",
-      "accounts.db-wal",
-      "accounts.db-journal",
-    ] {
-      assert!(is_account_group_file(Path::new(name)), "{name}");
-    }
-    assert!(!is_account_group_file(Path::new("profiles/accounts.db")));
-    assert!(!is_account_group_file(Path::new("settings.json")));
-    assert!(should_skip_legacy_entry(std::ffi::OsStr::new(
-      "accounts.db-shm"
-    )));
-    assert!(should_skip_legacy_entry(std::ffi::OsStr::new(
-      ".accounts.json.tmp.abc"
-    )));
-    assert!(!should_skip_legacy_entry(std::ffi::OsStr::new(
-      "accounts.db-wal"
-    )));
-  }
-
-  #[test]
-  fn staging_migration_lands_valid_tree_and_keeps_legacy() {
-    let legacy = TempDir::new("legacy-ok");
-    let portable = TempDir::new("portable-ok");
-    std::fs::write(
-      legacy.0.join("accounts.json"),
-      br#"{"version":2,"accounts":[]}"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(legacy.0.join("profiles")).unwrap();
-    std::fs::write(legacy.0.join("profiles").join("p.txt"), b"profile").unwrap();
-    std::fs::write(legacy.0.join("cue-callback-port"), b"12345").unwrap();
-    // Existing portable non-account file is kept, not overwritten.
-    std::fs::create_dir_all(portable.0.join("profiles")).unwrap();
-    std::fs::write(portable.0.join("profiles").join("p.txt"), b"portable").unwrap();
-
-    migrate_legacy_tree(&legacy.0, &portable.0).expect("migration should land");
-    assert!(portable.0.join("accounts.json").exists());
-    assert_eq!(
-      std::fs::read(portable.0.join("profiles").join("p.txt")).unwrap(),
-      b"portable"
-    );
-    assert!(!portable.0.join("cue-callback-port").exists());
-    assert!(legacy.0.join("accounts.json").exists());
-    // Complete landing clears the incomplete marker.
-    assert!(!portable
-      .0
-      .join(crate::storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER)
-      .exists());
-  }
-
-  #[test]
-  fn partial_landing_marker_cleanup_allows_retry() {
-    let legacy = TempDir::new("legacy-partial");
-    let portable = TempDir::new("portable-partial");
-    std::fs::write(
-      legacy.0.join("accounts.json"),
-      br#"{"version":2,"accounts":[]}"#,
-    )
-    .unwrap();
-    std::fs::write(legacy.0.join("accounts.json.bak"), b"{}").unwrap();
-    // Simulate power loss mid-landing: one sentinel landed, marker left.
-    std::fs::write(portable.0.join("accounts.json"), b"{\"partial\"").unwrap();
-    let incomplete = portable
-      .0
-      .join(crate::storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
-    std::fs::write(&incomplete, "accounts.json\t9\naccounts.json.bak\t2\n").unwrap();
-    // An unlisted portable file must survive cleanup.
-    std::fs::write(portable.0.join("settings.json"), b"{}").unwrap();
-
-    cleanup_incomplete_migration(&portable.0, &incomplete)
-      .expect("partial cleanup should succeed");
-    assert!(!portable.0.join("accounts.json").exists());
-    assert!(!incomplete.exists());
-    assert!(portable.0.join("settings.json").exists());
-
-    migrate_legacy_tree(&legacy.0, &portable.0).expect("retry should land full group");
-    assert_eq!(
-      std::fs::read(portable.0.join("accounts.json")).unwrap(),
-      br#"{"version":2,"accounts":[]}"#
-    );
-    assert!(portable.0.join("accounts.json.bak").exists());
-  }
-
-  #[test]
-  fn incomplete_marker_with_unlisted_name_refuses_cleanup() {
-    let portable = TempDir::new("portable-marker-bad");
-    std::fs::write(portable.0.join("settings.json"), b"{}").unwrap();
-    let incomplete = portable
-      .0
-      .join(crate::storage::PORTABLE_MIGRATION_INCOMPLETE_MARKER);
-    std::fs::write(&incomplete, "settings.json\t2\n").unwrap();
-    assert!(cleanup_incomplete_migration(&portable.0, &incomplete).is_err());
-    assert!(portable.0.join("settings.json").exists());
-  }
-
-  #[test]
-  fn staging_validation_failure_lands_nothing() {
-    let legacy = TempDir::new("legacy-bad");
-    let portable = TempDir::new("portable-bad");
-    std::fs::write(legacy.0.join("accounts.json"), b"not json").unwrap();
-    std::fs::write(legacy.0.join("extra.txt"), b"extra").unwrap();
-
-    let err = migrate_legacy_tree(&legacy.0, &portable.0).expect_err("corrupt json must fail");
-    assert!(err.contains("accounts.json"), "{err}");
-    assert!(!portable.0.join("accounts.json").exists());
-    assert!(!portable.0.join("extra.txt").exists());
-    // Staging dir is cleaned up, so a retry starts from a clean slate.
-    assert_eq!(std::fs::read_dir(&portable.0).unwrap().count(), 0);
-  }
 }

@@ -1330,7 +1330,7 @@ impl SessionManager {
     let (saved_path, download_id) = {
       let base_dir = self
         .configured_download_directory()
-        .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("downloads")))
+        .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
         .unwrap_or_else(|| app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from(".")));
       if let Ok(dest) = Self::write_download_file(&base_dir, &filename, |output| {
         std::io::Write::write_all(output, bundle_json.as_bytes())

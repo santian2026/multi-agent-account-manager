@@ -514,36 +514,6 @@ impl Database {
 impl AccountStorage {
   pub(super) fn open(legacy: &Path) -> (Self, AccountsStoreFile, Option<String>) {
     let directory = legacy.parent().unwrap_or_else(|| Path::new("."));
-    // Portable migration was needed but failed and left a marker: do
-    // not let Database::open create a fresh empty accounts.db here,
-    // because that sentinel would seal the legacy data out and the
-    // migration would never retry. Surface the failure, stop writes,
-    // and keep the retry opportunity for the next launch. If sentinel
-    // data has since appeared (migration succeeded or the user copied
-    // data in manually), the marker is stale and ignored.
-    if !has_account_store_data(directory)
-      && !matches!(
-        directory.join(PORTABLE_MIGRATION_FAILED_MARKER).try_exists(),
-        Ok(false)
-      )
-    {
-      let detail = fs::read_to_string(directory.join(PORTABLE_MIGRATION_FAILED_MARKER))
-        .map(|text| text.trim().chars().take(500).collect::<String>())
-        .unwrap_or_default();
-      let notice = if detail.is_empty() {
-        "旧数据迁移未完成，已停止写入且未创建空库；旧数据仍在原位置，修复后重启将自动重试迁移"
-          .to_string()
-      } else {
-        format!(
-          "旧数据迁移未完成，已停止写入且未创建空库；旧数据仍在原位置，修复后重启将自动重试迁移。{detail}"
-        )
-      };
-      return (
-        Self { database: None, legacy: None, error: Some(notice.clone()) },
-        AccountsStoreFile::default(),
-        Some(notice),
-      );
-    }
     match Database::open(directory) {
       Ok((database, store)) => (
         Self { database: Some(Mutex::new(database)), legacy: None, error: None }, store, None
@@ -894,29 +864,6 @@ mod tests {
       Some("deadbeef1234")
     );
     assert!(storage.find_sync_blob_sha256("missing.png").is_none());
-  }
-
-  #[test]
-  fn migration_failed_marker_blocks_empty_store_creation() {
-    let dir = TempDir::new("marker");
-    let legacy = dir.0.join("accounts.json");
-    fs::write(dir.0.join(PORTABLE_MIGRATION_FAILED_MARKER), "copy failed").unwrap();
-
-    let (mut storage, mut store, notice) = AccountStorage::open(&legacy);
-    assert!(notice.is_some());
-    assert!(storage.error().is_some());
-    assert!(storage.save(&mut store, MessageWrites::All).is_err());
-    // No empty store may be created while migration is still pending.
-    assert!(!dir.0.join("accounts.db").exists());
-    assert!(!legacy.exists());
-    drop(storage);
-
-    // Once real data is present the marker is stale and ignored.
-    save_store_atomic(&legacy, &AccountsStoreFile::default()).unwrap();
-    let (reopened, _store, notice2) = AccountStorage::open(&legacy);
-    assert!(notice2.is_none());
-    assert!(reopened.error().is_none());
-    assert!(dir.0.join("accounts.db").exists());
   }
 
   #[test]

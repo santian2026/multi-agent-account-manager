@@ -2401,8 +2401,8 @@ fn push_validated_imported_cookie(
   domain_cookie: Option<bool>,
   raw_path: Option<&str>,
   mut secure: bool,
-  mut http_only: bool,
-  mut same_site: Option<String>,
+  http_only: bool,
+  same_site: Option<String>,
   max_age_secs: Option<i64>,
 ) {
   let name = raw_name.trim();
@@ -2413,8 +2413,7 @@ fn push_validated_imported_cookie(
   {
     return;
   }
-  if raw_value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0 | b';')) {
-    eprintln!("[cookie-import] dropped cookie illegal value chars");
+  if raw_value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
     return;
   }
   let value = raw_value.to_string();
@@ -2425,17 +2424,12 @@ fn push_validated_imported_cookie(
     .filter(|d| !d.is_empty())
     .unwrap_or_else(|| default_clean.clone());
   let check_host = domain.trim_start_matches('.');
-  let parent_of_default = default_clean
-    .split_once('.')
-    .is_some_and(|(_, parent)| parent.contains('.') && check_host == parent);
   if check_host.is_empty()
     || (!crate::providers::host_matches(check_host, &default_clean)
-      && !parent_of_default
-      && !allowed_hosts.iter().any(|allowed| {
-        allowed == "*" || crate::providers::host_matches(check_host, allowed)
-      }))
+      && !allowed_hosts
+        .iter()
+        .any(|allowed| crate::providers::host_matches(check_host, allowed)))
   {
-    eprintln!("[cookie-import] dropped cookie domain mismatch name_present={}", !name.is_empty());
     return;
   }
 
@@ -2470,11 +2464,6 @@ fn push_validated_imported_cookie(
     };
     if name.starts_with("__Secure-") {
       secure = true;
-      // 真实 __Secure- 会话 Cookie 均为 HttpOnly；Netscape 导出常丢 #HttpOnly_ 前缀，补回防页面脚本覆盖。
-      http_only = true;
-      if same_site.is_none() {
-        same_site = Some("lax".to_string());
-      }
     }
   }
 
@@ -2991,44 +2980,10 @@ pub fn imported_cookie_to_tauri(
   Ok(cookie)
 }
 
-/// 该 Cookie 按 RFC 6265 作用域规则是否会随请求发往 entry_url。
-/// 导入校验只能对这类 Cookie 用 GetCookies(entry_url) 回读：path=/chat、
-/// host-only doubao.com 等 Cookie 本就不发往 https://www.doubao.com/，
-/// 要求全部出现在入口回读里会把正常导入误报为 domain 不匹配（豆包实测）。
-#[cfg(any(windows, test))]
-fn cookie_spec_sent_to_url(spec: &ImportedCookieSpec, entry_url: &str) -> bool {
-  let Ok(url) = url::Url::parse(entry_url) else {
-    return false;
-  };
-  let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
-    return false;
-  };
-  if spec.secure && url.scheme() != "https" {
-    return false;
-  }
-  let domain = spec.domain.to_ascii_lowercase();
-  let domain_host = domain.trim_start_matches('.');
-  let domain_ok = if domain.starts_with('.') {
-    host == domain_host || host.ends_with(&format!(".{domain_host}"))
-  } else {
-    host == domain_host
-  };
-  if !domain_ok {
-    return false;
-  }
-  let cookie_path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
-  let request_path = if url.path().is_empty() { "/" } else { url.path() };
-  request_path == cookie_path
-    || (request_path.starts_with(cookie_path)
-      && (cookie_path.ends_with('/')
-        || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
-}
-
 #[cfg(windows)]
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
   specs: &[ImportedCookieSpec],
-  entry_url: &str,
 ) -> Result<(), String> {
   use std::collections::HashSet;
   use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -3038,8 +2993,22 @@ pub async fn write_windows_cookie_specs(
   use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
   use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 
-  // 导入前清掉全部同名旧 Cookie（任意 domain 变体/path）：旧值残留会与新值同名重复发送，服务端可能读到旧值。
-  let replace_names: HashSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+  let replace_conflicts: HashSet<(String, String, String)> = specs
+    .iter()
+    .filter_map(|spec| {
+      let domain = spec.domain.to_ascii_lowercase();
+      let opposite = domain
+        .strip_prefix('.')
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!(".{domain}"));
+      let has_opposite = specs.iter().any(|other| {
+        other.name == spec.name
+          && other.domain.eq_ignore_ascii_case(&opposite)
+          && other.path == spec.path
+      });
+      (!has_opposite).then(|| (spec.name.clone(), opposite, spec.path.clone()))
+    })
+    .collect();
 
   let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
   let pending_specs = specs.to_vec();
@@ -3084,7 +3053,7 @@ pub async fn write_windows_cookie_specs(
           Ok(())
         };
 
-        if replace_names.is_empty() {
+        if replace_conflicts.is_empty() {
           apply_all(&manager, pending_specs)?;
           let _ = sender.send(Ok(()));
           return Ok::<(), windows::core::Error>(());
@@ -3105,7 +3074,11 @@ pub async fn write_windows_cookie_specs(
                   let mut raw = PWSTR::null();
                   old.Name(&mut raw)?;
                   let name = take_pwstr(raw);
-                  if replace_names.contains(&name) {
+                  old.Domain(&mut raw)?;
+                  let domain = take_pwstr(raw).to_ascii_lowercase();
+                  old.Path(&mut raw)?;
+                  let path = take_pwstr(raw);
+                  if replace_conflicts.contains(&(name, domain, path)) {
                     let _ = mgr_cb.DeleteCookie(&old);
                   }
                 }
@@ -3127,60 +3100,36 @@ pub async fn write_windows_cookie_specs(
     .map_err(|_| "写入账号 Cookie 超时".to_string())?
     .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
 
-  // 两层回读：全部 Cookie 用 GetCookies(null) 验确实写入 profile；
-  // 只有按作用域本应发往入口的 Cookie，才用 GetCookies(entry_url) 验发送。
-  // 豆包导出含 path=/chat、host-only 等不发往入口根路径的 Cookie，
-  // 一律要求出现在入口回读里会误报 domain 不匹配。
-  let written_all = read_windows_cookie_specs_for_uri(webview, Vec::new(), None).await?;
-  let written_entry =
-    read_windows_cookie_specs_for_uri(webview, Vec::new(), Some(entry_url)).await?;
-  let index_by_scope = |cookies: &[ImportedCookieSpec]| {
-    cookies
-      .iter()
-      .map(|cookie| {
-        let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
-        (
-          (cookie.name.clone(), cookie.domain.to_ascii_lowercase(), path.to_string()),
-          // owned 值：闭包返回借用值的 HashMap 生命周期无法推断（Windows 编译 error）。
-          cookie.clone(),
-        )
-      })
-      .collect::<std::collections::HashMap<_, _>>()
-  };
-  let all_by_scope = index_by_scope(&written_all);
-  let entry_by_scope = index_by_scope(&written_entry);
-  let spec_matches = |cookie: &ImportedCookieSpec, spec: &ImportedCookieSpec| {
-    cookie.value == spec.value
-      && cookie.secure == spec.secure
-      && cookie.http_only == spec.http_only
-      && spec
-        .same_site
-        .as_ref()
-        .is_none_or(|same_site| cookie.same_site.as_ref() == Some(same_site))
-  };
-  let mut missing: Vec<String> = Vec::new();
+  let written = read_windows_cookie_specs(webview, Vec::new()).await?;
+  let written_by_scope: std::collections::HashMap<_, _> = written
+    .iter()
+    .map(|cookie| {
+      let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
+      ((cookie.name.as_str(), cookie.domain.as_str(), path), cookie)
+    })
+    .collect();
+  let mut expected_by_scope = std::collections::HashMap::new();
   for spec in specs {
     let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
-    let key = (
-      spec.name.clone(),
-      spec.domain.to_ascii_lowercase(),
-      path.to_string(),
+    expected_by_scope.insert(
+      (spec.name.as_str(), spec.domain.to_ascii_lowercase(), path),
+      spec,
     );
-    let written_ok = all_by_scope
-      .get(&key)
-      .is_some_and(|cookie| spec_matches(cookie, spec));
-    let entry_ok = !cookie_spec_sent_to_url(spec, entry_url)
-      || entry_by_scope
-        .get(&key)
-        .is_some_and(|cookie| spec_matches(cookie, spec));
-    if !written_ok || !entry_ok {
-      // 只记名称/域/路径，不记值。
-      missing.push(format!("{}@{} path={}", spec.name, spec.domain, path));
-    }
   }
-  if !missing.is_empty() {
-    eprintln!("[cookie-import] verify missing count={} cookies={missing:?}", missing.len());
-    return Err("部分 Cookie 未写入或对入口地址不发送（domain 作用域不匹配），请重新导出导入".to_string());
+  if expected_by_scope.iter().any(|((name, domain, path), spec)| {
+    written_by_scope
+      .get(&(*name, domain.as_str(), *path))
+      .is_none_or(|cookie| {
+        cookie.value != spec.value
+          || cookie.secure != spec.secure
+          || cookie.http_only != spec.http_only
+          || spec
+            .same_site
+            .as_ref()
+            .is_some_and(|same_site| cookie.same_site.as_ref() != Some(same_site))
+      })
+  }) {
+    return Err("部分 Cookie 未写入 Windows 隔离资料".to_string());
   }
   Ok(())
 }
@@ -3190,32 +3139,21 @@ pub async fn read_windows_cookie_specs(
   webview: &tauri::Webview,
   allowed_hosts: Vec<String>,
 ) -> Result<Vec<ImportedCookieSpec>, String> {
-  read_windows_cookie_specs_for_uri(webview, allowed_hosts, None).await
-}
-
-#[cfg(windows)]
-pub async fn read_windows_cookie_specs_for_uri(
-  webview: &tauri::Webview,
-  allowed_hosts: Vec<String>,
-  uri: Option<&str>,
-) -> Result<Vec<ImportedCookieSpec>, String> {
   use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
   };
   use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
-  use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
+  use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 
-  let uri_owned: Option<String> = uri.map(ToString::to_string);
   let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
   webview
     .with_webview(move |view| unsafe {
       let result = (|| {
         let manager = view.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?.CookieManager()?;
         let completed = sender.clone();
-        let uri_hstring = uri_owned.as_ref().map(|u| HSTRING::from(u.as_str()));
         manager.GetCookies(
-          uri_hstring.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())),
+          PCWSTR::null(),
           &GetCookiesCompletedHandler::create(Box::new(move |status, cookies| {
             let result = (|| {
               status?;
@@ -3869,10 +3807,9 @@ where
             }
             let req_text = String::from_utf8_lossy(&buf[..n]);
             let Some((is_preflight, payload)) = parse_hark_callback_request(&req_text) else {
-              eprintln!("[hark-login] callback parse failed bytes={}", n);
               let _ = socket
                 .write_all(
-                  b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                  b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
               return;
@@ -3880,17 +3817,17 @@ where
             if is_preflight {
               let _ = socket
                 .write_all(
-                  b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n",
+                  b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n",
                 )
                 .await;
               return;
             }
             #[cfg(target_os = "android")]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>已收到 Hark 授权回调</h3><p style=\"color:#666;margin-bottom:20px\">请回「叠号」确认登录结果…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">点击返回「叠号」</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666;margin-bottom:20px\">正在自动返回「叠号」…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">点击返回「叠号」</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
             #[cfg(not(target_os = "android"))]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>已收到 Hark 授权回调</h3><p style=\"color:#666\">请回「叠号」确认登录结果，您可以关闭此页面。</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>叠号</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666\">正在返回「叠号」，您可以关闭此页面。</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
             let resp = format!(
-              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
               body_html.len(),
               body_html
             );
@@ -5041,48 +4978,6 @@ mod tests {
       assert_eq!(tauri_ck.name(), "__Host-sess");
       assert_eq!(tauri_ck.value(), "tok1");
     }
-  }
-
-  #[test]
-  fn parse_imported_cookies_secure_prefix_forces_http_only_and_lax() {
-    let allowed = vec!["app.hark.com".to_string(), "hark.com".to_string()];
-    let now = 1_700_000_000i64;
-    // Netscape 导出无 #HttpOnly_ 前缀、secure 列 FALSE：__Secure- 仍须补 Secure+HttpOnly+Lax，domain 保留 .hark.com
-    let netscape = format!(
-      ".hark.com\tTRUE\t/\tFALSE\t{}\t__Secure-hark.session_token\ttok\n",
-      now + 3600
-    );
-    let parsed = parse_imported_cookies(&netscape, "app.hark.com", &allowed, now).unwrap();
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].domain, ".hark.com");
-    assert!(parsed[0].secure);
-    assert!(parsed[0].http_only);
-    assert_eq!(parsed[0].same_site.as_deref(), Some("lax"));
-  }
-
-  #[test]
-  fn cookie_spec_sent_to_url_respects_domain_and_path_scope() {
-    let mk = |domain: &str, path: &str| ImportedCookieSpec {
-      name: "sessionid".to_string(),
-      value: "v".to_string(),
-      domain: domain.to_string(),
-      path: path.to_string(),
-      secure: true,
-      http_only: true,
-      same_site: None,
-      max_age_secs: None,
-    };
-    let entry = "https://www.doubao.com/";
-    // 豆包关键会话 Cookie：.doubao.com + / 必须发往入口
-    assert!(cookie_spec_sent_to_url(&mk(".doubao.com", "/"), entry));
-    assert!(cookie_spec_sent_to_url(&mk("www.doubao.com", "/"), entry));
-    // 导出里真实存在的非入口作用域 Cookie：不发往入口根路径，不得误报
-    assert!(!cookie_spec_sent_to_url(&mk("www.doubao.com", "/chat"), entry));
-    assert!(!cookie_spec_sent_to_url(&mk("doubao.com", "/"), entry));
-    assert!(!cookie_spec_sent_to_url(&mk(".bytedance.com", "/"), entry));
-    // path 前缀规则
-    assert!(cookie_spec_sent_to_url(&mk(".doubao.com", "/chat"), "https://www.doubao.com/chat/1"));
-    assert!(!cookie_spec_sent_to_url(&mk(".doubao.com", "/chat"), "https://www.doubao.com/chatroom"));
   }
 
   #[test]

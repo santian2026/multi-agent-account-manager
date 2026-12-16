@@ -107,29 +107,6 @@ export interface ImChannelSaveResponse {
   statuses: ImChannelRuntimeStatus[];
 }
 
-export interface DispatchBridgeConfig {
-  enabled: boolean;
-  serverUrl: string;
-  tokenSet?: boolean;
-  clearToken?: boolean;
-  token: string;
-  pollIntervalSecs: number;
-}
-
-export interface DispatchBridgeStatus {
-  running: boolean;
-  connected: boolean;
-  stateLabel: string;
-  lastError?: string | null;
-  lastPollAtMs?: number | null;
-  handledCount: number;
-}
-
-export interface DispatchSaveResponse {
-  snapshot: ManagerSnapshot;
-  status: DispatchBridgeStatus;
-}
-
 export interface ImWechatQrStartResult {
   qrcode: string;
   qrSvgDataUrl: string;
@@ -289,7 +266,6 @@ export interface McpToolTestResult {
 
 export interface AppSettings {
   minimizeToTray: boolean;
-  autostartEnabled?: boolean;
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
@@ -312,7 +288,6 @@ export interface AppSettings {
   browserBridge?: BrowserBridgeConfig;
   computerUse?: ComputerUseSettings;
   imChannels?: ImChannelConfig[];
-  dispatchBridge?: DispatchBridgeConfig;
   mcpServers?: McpServerConfig[];
   localMcp?: LocalMcpServerConfig;
   providerOrder?: string[];

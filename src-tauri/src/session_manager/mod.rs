@@ -395,7 +395,6 @@ struct InnerState {
   dot_oauth_authorize_url: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
   xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
-  xiaodou_qr_tokens: HashMap<String, (String, u64)>,
   notice: Option<String>,
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -519,7 +518,6 @@ struct PendingHarkLogin {
 #[derive(Default)]
 struct PendingHarkLoginState {
   nonces: HashMap<String, PendingHarkLogin>,
-  last_trigger: HashMap<String, std::time::Instant>,
   #[cfg(mobile)]
   last_browser_open: Option<(String, u64)>,
 }
@@ -531,14 +529,7 @@ impl PendingHarkLoginState {
     started: crate::protocol_hark::HarkSocialOAuthStart,
   ) -> (String, String) {
     let now = std::time::Instant::now();
-    self.nonces.retain(|_, pending| pending.expires_at > now);
-    // 同账号多次触发不互杀旧 nonce（旧授权标签页仍可完成），每账号上限 4，超限淘汰最早过期者。
-    loop {
-      let same: Vec<String> = self.nonces.iter().filter(|(_, p)| p.uuid == uuid).map(|(k, _)| k.clone()).collect();
-      if same.len() < 4 { break; }
-      let oldest = same.iter().min_by_key(|k| self.nonces[*k].expires_at).cloned();
-      match oldest { Some(k) => { self.nonces.remove(&k); } None => break }
-    }
+    self.nonces.retain(|_, pending| pending.uuid != uuid && pending.expires_at > now);
     self.nonces.insert(
       started.pkce.nonce.clone(),
       PendingHarkLogin {
@@ -557,8 +548,7 @@ impl PendingHarkLoginState {
   fn browser_url(&self, uuid: &str) -> Option<String> {
     let now = std::time::Instant::now();
     self.nonces.values()
-      .filter(|pending| pending.uuid == uuid && pending.expires_at > now)
-      .max_by_key(|pending| pending.expires_at)
+      .find(|pending| pending.uuid == uuid && pending.expires_at > now)
       .map(|pending| pending.browser_url.clone())
   }
 }
@@ -901,8 +891,6 @@ pub struct SessionManager {
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
-  #[cfg(desktop)]
-  autostart_intent: AtomicBool,
   auto_approve: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
@@ -948,8 +936,6 @@ pub struct SessionManager {
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
   #[cfg(desktop)]
   im_channels: Arc<crate::im_channel::ImChannelRuntime>,
-  #[cfg(desktop)]
-  dispatch_bridge: Arc<crate::dispatch_bridge::DispatchBridgeRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   inner: Mutex<InnerState>,
 }
@@ -981,8 +967,6 @@ impl SessionManager {
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
-    #[cfg(desktop)]
-    let initial_autostart = loaded.store.settings.autostart_enabled;
     let initial_auto_approve = loaded.store.settings.auto_approve;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
@@ -1004,8 +988,6 @@ impl SessionManager {
       crate::mcp_bridge::LocalMcpServerRuntime::new(loaded.store.settings.local_mcp.clone());
     #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
-    #[cfg(desktop)]
-    let dispatch_bridge = crate::dispatch_bridge::DispatchBridgeRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
     Self {
@@ -1014,8 +996,6 @@ impl SessionManager {
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
-      #[cfg(desktop)]
-      autostart_intent: AtomicBool::new(initial_autostart),
       auto_approve: AtomicBool::new(initial_auto_approve),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
@@ -1058,8 +1038,6 @@ impl SessionManager {
       local_mcp,
       #[cfg(desktop)]
       im_channels,
-      #[cfg(desktop)]
-      dispatch_bridge,
       self_hosted_rt,
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
@@ -1095,7 +1073,6 @@ impl SessionManager {
         dot_oauth_authorize_url: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
-        xiaodou_qr_tokens: HashMap::new(),
         notice: loaded.startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
@@ -1128,7 +1105,6 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
-    fresh_session: bool,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
     {
@@ -1144,29 +1120,16 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = if fresh_session {
-      crate::protocol_muse::send_and_stream_reply_fresh_session(
-        proxy_url,
-        cookie_header,
-        prompt,
-        attachments,
-        progress_tx,
-        Some(&muse_auto),
-        checkpoint,
-      )
-      .await
-    } else {
-      crate::protocol_muse::send_and_stream_reply_with_auto_approve(
-        proxy_url,
-        cookie_header,
-        prompt,
-        attachments,
-        progress_tx,
-        Some(&muse_auto),
-        checkpoint,
-      )
-      .await
-    };
+    let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+      proxy_url,
+      cookie_header,
+      prompt,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    )
+    .await;
     let mut locked = self.inner.lock().await;
     if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
       *cnt = cnt.saturating_sub(1);
@@ -1884,14 +1847,7 @@ impl SessionManager {
       conflicts: locked.conflicts.clone(),
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
-      settings: {
-        // Never send the dispatch desktop token to the frontend.
-        let mut settings = locked.store.settings.clone();
-        settings.dispatch_bridge.token_set =
-          !settings.dispatch_bridge.token.is_empty();
-        settings.dispatch_bridge.token.clear();
-        settings
-      },
+      settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats: locked.store.group_chats.clone(),
@@ -2356,17 +2312,6 @@ impl SessionManager {
           self
             .im_channels
             .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
-        }
-      }
-      {
-        let dispatch_cfg = {
-          let locked = self.inner.lock().await;
-          locked.store.settings.dispatch_bridge.clone()
-        };
-        if dispatch_cfg.enabled {
-          self
-            .dispatch_bridge
-            .sync_with_config(Arc::clone(self), app.clone(), dispatch_cfg);
         }
       }
       self.start_webview_reply_notify_watcher(app.clone());

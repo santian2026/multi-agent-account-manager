@@ -1143,13 +1143,13 @@ impl SessionManager {
     url: &Url,
     current_dest: &std::path::Path,
   ) -> PathBuf {
-    // Portable default: downloads land in <app-data>/downloads next to the
-    // executable (F: drive install => F: drive downloads), never C: Downloads.
     let fallback_dir = app
       .path()
-      .app_data_dir()
-      .map(|d| d.join("downloads"))
-      .unwrap_or_else(|_| std::env::temp_dir());
+      .download_dir()
+      .ok()
+      .or_else(|| app.path().desktop_dir().ok())
+      .or_else(|| app.path().home_dir().ok())
+      .unwrap_or_else(std::env::temp_dir);
 
     let raw_parent = current_dest
       .parent()
@@ -1392,8 +1392,6 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
-    let popup_profile_dir = profile_dir.to_path_buf();
-    let popup_uuid = parsed_uuid;
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -1545,22 +1543,10 @@ impl SessionManager {
         }
         NavigationDecision::Deny => {
           if Self::has_explicit_download_hint(url) {
-            // 下载参数不绕过白名单：外站转系统浏览器，不在账号 profile 内打开
-            let _ = open::that_detached(url.as_str());
-            return false;
+            return true;
           }
           if Self::is_probable_download_url(url) {
             let _ = open::that_detached(url.as_str());
-          } else if matches!(url.scheme(), "https" | "http") {
-            // 白名单外导航不再静默：日志+提示（登录跳转被拦时用户能看到原因）
-            let host = url.host_str().unwrap_or("").to_string();
-            eprintln!("[login] navigation denied provider={} host={host}", key_for_nav.provider_id.as_str());
-            let mgr_err = Arc::clone(&mgr_for_nav);
-            let app_err = app_for_nav.clone();
-            let pname = key_for_nav.provider_id.as_str().to_string();
-            tauri::async_runtime::spawn(async move {
-              mgr_err.notice_hark_callback_issue(&app_err, format!("{pname} 页面跳转到未允许的域名 {host} 已拦截；若是登录跳转请截图反馈，或改用 Cookie 导入")).await;
-            });
           }
           false
         }
@@ -1643,15 +1629,7 @@ impl SessionManager {
         &popup_label,
         tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
       )
-      .disable_drag_drop_handler();
-      // 弹窗必须绑同一账号 profile，否则登录 cookie 落默认目录、账号看不到
-      #[cfg(target_os = "macos")]
-      let popup_builder = popup_builder.data_store_identifier(*popup_uuid.as_bytes());
-      #[cfg(not(target_os = "macos"))]
-      let popup_builder = popup_builder.data_directory(popup_profile_dir.clone());
-      #[cfg(target_os = "macos")]
-      let _ = &popup_profile_dir;
-      let popup_builder = popup_builder
+      .disable_drag_drop_handler()
       .window_features(features)
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MAAM_AUTO_APPROVE_WATCHER__",
@@ -1754,15 +1732,7 @@ impl SessionManager {
             window: popup_window,
           }
         }
-        Err(err) => {
-          eprintln!("[login] auth popup build failed: {err}");
-          let mgr_err = Arc::clone(&mgr_for_popup);
-          let app_err = app_for_popup.clone();
-          tauri::async_runtime::spawn(async move {
-            mgr_err.notice_hark_callback_issue(&app_err, format!("登录弹窗打开失败，请重试或改用 Cookie 导入：{err}")).await;
-          });
-          tauri::webview::NewWindowResponse::Deny
-        }
+        Err(_) => tauri::webview::NewWindowResponse::Deny,
       }
     })
     .on_download(move |_wv, event| {

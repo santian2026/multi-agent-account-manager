@@ -1787,14 +1787,13 @@ impl SessionManager {
       let apply_res: Result<Option<platform::CookieExpirySummary>, String> = async {
         platform::verify_desktop_profile_binding(&wv, parsed_uuid, profile_dir).await?;
         #[cfg(windows)]
-        platform::write_windows_cookie_specs(&wv, specs, url.as_str()).await?;
+        platform::write_windows_cookie_specs(&wv, specs).await?;
         #[cfg(not(windows))]
         for cookie in tauri_cookies {
           wv.set_cookie(cookie)
             .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
         }
-        // 冷导入临时视图关闭前多等落盘，避免异步提交未完成丢登录态。
-        tokio::time::sleep(std::time::Duration::from_millis(if created_temp { 2000 } else { 350 })).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         #[cfg(windows)]
         {
           if created_temp {
@@ -1895,7 +1894,8 @@ impl SessionManager {
         .ok_or_else(|| "服务入口域名无效".to_string())?
         .to_string();
       let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)
-        .map_err(|e| format!("代理解析失败，已取消导入（不会直连）：{e}"))?
+        .ok()
+        .flatten()
         .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
         .map(|u| u.to_string())
         .unwrap_or_default();
@@ -1915,44 +1915,6 @@ impl SessionManager {
       (now_ms() / 1000) as i64,
     )?;
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
-    eprintln!(
-      "[cookie-import] provider={} count={} cookies={:?}",
-      provider_id.as_str(),
-      specs.len(),
-      specs
-        .iter()
-        .map(|c| format!("{}@{} secure={} http_only={} same_site={:?}", c.name, c.domain, c.secure, c.http_only, c.same_site))
-        .collect::<Vec<_>>()
-    );
-    // Hark 导入前服务端预验证：区分 Cookie 本身被拒与 WebView 作用域/旧值问题，失败明确提示不静默。
-    let hark_verify_notice: Option<String> = if provider_id.is_hark() {
-      let header = specs
-        .iter()
-        .map(|c| format!("{}={}", c.name, c.value))
-        .collect::<Vec<_>>()
-        .join("; ");
-      let proxy_opt = platform::parse_account_proxy(&proxy_raw).ok().flatten();
-      match crate::protocol_hark::check_session(proxy_opt.as_ref(), &header).await {
-        crate::protocol_client::ProtocolOutcome::Ok(_) => {
-          eprintln!("[cookie-import] hark session verify ok");
-          Some("Hark Cookie 服务端验证通过，正在进入聊天页".to_string())
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          eprintln!("[cookie-import] hark session verify needs_auth: {msg}");
-          // 坏 Cookie 不写入，避免覆盖现有可用登录态
-          return Err(format!("Hark Cookie 服务端不认，未写入（原登录态保留）：{msg}。请在系统浏览器重新登录后重新导出再导入"));
-        }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
-          eprintln!("[cookie-import] hark session verify fallback: {msg}");
-          Some(format!("Hark Cookie 已写入，服务端验证未完成（{msg}），正在刷新页面确认"))
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
-          Some(format!("Hark Cookie 已写入，需要确认：{}", approval.summary))
-        }
-      }
-    } else {
-      None
-    };
 
     let win_cold_summary = self
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
@@ -1960,12 +1922,6 @@ impl SessionManager {
     self.invalidate_windows_protocol_cookie_cache(&key);
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
-    }
-    if provider_id.is_cue() {
-      self.clear_pending_cue_login(&uuid);
-    }
-    if provider_id.is_dot() {
-      self.cancel_pending_dot_oauth_for_uuid(&uuid);
     }
 
     #[cfg(desktop)]
@@ -2014,24 +1970,10 @@ impl SessionManager {
       }
 
       if was_active || was_warm {
-        // 原地导航刷新：销毁重建 WebView 可能在 Cookie 落盘前关闭导致登录态丢失。
-        let existing_wv = {
-          let locked = self.inner.lock().await;
-          locked.warm_pool.get(&key).and_then(|entry| app.get_webview(&entry.webview_label))
-        };
-        let nav_url = if provider_id.is_hark() {
-          Url::parse("https://app.hark.com/chat").unwrap_or_else(|_| url.clone())
-        } else {
-          url.clone()
-        };
-        let navigated = existing_wv.as_ref().is_some_and(|wv| wv.navigate(nav_url).is_ok());
-        if !navigated {
-          tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-          let _ = self.reload_account(app, raw_provider, raw_uuid).await?;
-        }
+        let _ = self.reload_account(app, raw_provider, raw_uuid).await?;
         let snap = {
           let mut locked = self.inner.lock().await;
-          locked.notice = Some(hark_verify_notice.clone().unwrap_or_else(|| "Cookie 已写入并刷新页面，正在确认登录态".to_string()));
+          locked.notice = Some("已通过 Cookie 更新账号登录态并刷新页面".to_string());
           Self::snapshot_from_locked(&locked)
         };
         self.emit_snapshot(app, &snap);
@@ -2046,7 +1988,7 @@ impl SessionManager {
 
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some(hark_verify_notice.clone().unwrap_or_else(|| "Cookie 已写入，点击账号加载后确认登录态".to_string()));
+        locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可加载".to_string());
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
@@ -2055,7 +1997,7 @@ impl SessionManager {
 
     #[cfg(mobile)]
     {
-      let _ = (win_cold_summary, &hark_verify_notice);
+      let _ = win_cold_summary;
       if provider_id.is_cue() {
         return self.refresh_cue_account_status(app, &uuid).await;
       }

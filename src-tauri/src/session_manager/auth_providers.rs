@@ -116,6 +116,7 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.clone(),
     };
+    self.clear_pending_cue_login(&uuid);
     let clean_tok = token.trim();
     if clean_tok.is_empty() {
       return Err("Cue 登录 Token 为空".to_string());
@@ -149,7 +150,6 @@ impl SessionManager {
       }
     };
 
-    self.clear_pending_cue_login(&uuid);
     let entry_url = Url::parse("https://cue.im/").map_err(|_| "Cue 入口地址无效".to_string())?;
     let specs = crate::protocol_cue::build_cue_cookie_specs(clean_tok);
     self
@@ -226,24 +226,16 @@ impl SessionManager {
   #[cfg(any(desktop, target_os = "android"))]
   pub(super) async fn handle_cue_desktop_callback(self: &Arc<Self>, app: &AppHandle, callback_url: &str) {
     let Ok(url) = Url::parse(callback_url.trim()) else {
-      eprintln!("[cue-login] callback url parse failed");
-      self.notice_hark_callback_issue(app, "Cue 授权回调地址无效，请重新登录".to_string()).await;
       return;
     };
     if !matches!(url.scheme(), "cue" | "cuedev") {
-      eprintln!("[cue-login] callback scheme mismatch");
-      self.notice_hark_callback_issue(app, "Cue 授权回调类型不匹配，请重新登录".to_string()).await;
       return;
     }
     let Some((_, nonce)) = url.query_pairs().find(|(key, _)| key == "nonce") else {
-      eprintln!("[cue-login] callback without nonce");
-      self.notice_hark_callback_issue(app, "Cue 授权回调缺少校验参数（可能重复点击或授权页过期），请重新点一次登录".to_string()).await;
       return;
     };
     let pending = self.cue_login_state.lock().unwrap().nonces.remove(nonce.as_ref());
     let Some(pending) = pending else {
-      eprintln!("[cue-login] callback nonce unmatched");
-      self.notice_hark_callback_issue(app, "Cue 授权已收到但与本次登录不匹配（可能重复点击或授权页过期），请重新点一次登录".to_string()).await;
       return;
     };
 
@@ -310,38 +302,11 @@ impl SessionManager {
     app: &AppHandle,
     payload: platform::HarkOAuthCallbackPayload,
   ) {
-    let has_code = payload.code.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
-    let has_cookie = payload.cookie.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
-    let has_error = payload.error.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
-    if !has_code && !has_cookie && !has_error {
-      eprintln!("[hark-login] callback without code/cookie/error nonce_present={}", payload.nonce.is_some());
-      self.notice_hark_callback_issue(app, "Hark 授权回调缺少有效内容，请重新登录".to_string()).await;
+    let Some(nonce) = payload.nonce.as_deref() else {
       return;
-    }
-    // nonce 命中才消费；未命中不消费任何 pending 并明确提示（旧版静默丢弃）。
-    // nonce 缺失但有 code/cookie 且只有一个未过期 pending 时认领（对齐 iOS 兜底），
-    // 用该 pending 自己的 verifier redeem，绝不拿新 verifier 换旧 code。
-    let entry = {
-      let mut state = self.hark_login_state.lock().unwrap();
-      let now = std::time::Instant::now();
-      let nonce = payload.nonce.as_deref().map(str::trim).filter(|s| !s.is_empty());
-      let taken = match nonce {
-        Some(nonce) => state.nonces.remove(nonce),
-        None => {
-          state.nonces.retain(|_, pending| pending.expires_at > now);
-          if state.nonces.len() == 1 {
-            let key = state.nonces.keys().next().cloned().unwrap();
-            state.nonces.remove(&key)
-          } else { None }
-        }
-      };
-      // 清理其他过期 pending（本次命中的已取出，过期走下方 finish 清 waiting）
-      state.nonces.retain(|_, pending| pending.expires_at > now);
-      taken
     };
+    let entry = self.hark_login_state.lock().unwrap().nonces.remove(nonce);
     let Some(PendingHarkLogin { uuid, verifier, region, expires_at, .. }) = entry else {
-      eprintln!("[hark-login] callback nonce unmatched nonce_present={} has_code={} has_cookie={}", payload.nonce.is_some(), has_code, has_cookie);
-      self.notice_hark_callback_issue(app, "Hark 授权已收到但与本次登录不匹配（可能重复点击或授权页过期），请重新点一次登录".to_string()).await;
       return;
     };
     if expires_at <= std::time::Instant::now() {
@@ -437,7 +402,6 @@ impl SessionManager {
                 locked.hark_browser_waiting_uuid = None;
                 Self::apply_desktop_layout_locked(app, &locked);
               }
-              locked.notice = Some("Hark 登录成功".to_string());
               Self::snapshot_from_locked(&locked)
             };
             self.emit_snapshot(app, &snap);
@@ -475,21 +439,7 @@ impl SessionManager {
       self
         .finish_hark_oauth_error(app, &uuid, format!("Hark 授权失败: {err}"))
         .await;
-    } else {
-      eprintln!("[hark-login] callback fell through without code/cookie/error");
-      self.finish_hark_oauth_error(app, &uuid, "Hark 授权回调内容不完整，请重新登录".to_string()).await;
     }
-  }
-
-  pub(super) async fn notice_hark_callback_issue(&self, app: &AppHandle, msg: String) {
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      locked.notice = Some(msg);
-      Self::snapshot_from_locked(&locked)
-    };
-    self.emit_snapshot(app, &snap);
-    #[cfg(desktop)]
-    platform::focus_main_window(app);
   }
 
   pub(super) async fn finish_hark_oauth_error(&self, app: &AppHandle, uuid: &str, msg: String) {
@@ -515,22 +465,6 @@ impl SessionManager {
     uuid: &str,
     oauth_url: &str,
   ) {
-    let debounced = {
-      let mut state = self.hark_login_state.lock().unwrap();
-      let now = std::time::Instant::now();
-      state.last_trigger.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
-      if state.last_trigger.get(uuid).is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_millis(2500)) {
-        true
-      } else {
-        state.last_trigger.insert(uuid.to_string(), now);
-        false
-      }
-    };
-    if debounced {
-      eprintln!("[hark-login] trigger debounced");
-      self.notice_hark_callback_issue(app, "Hark 登录已在打开中，请勿重复点击".to_string()).await;
-      return;
-    }
     let provider = url::Url::parse(oauth_url)
       .ok()
       .and_then(|u| {
@@ -542,19 +476,12 @@ impl SessionManager {
 
     let proxy_url = {
       let locked = self.inner.lock().await;
-      let Some(acc) = locked.store.accounts.iter().find(|a| a.provider_id.is_hark() && a.uuid == uuid) else {
-        drop(locked);
-        self.finish_hark_oauth_error(app, uuid, "未找到对应的 Hark 账号，请刷新后重试".to_string()).await;
-        return;
-      };
-      match Self::resolve_account_effective_proxy(&locked.store, acc) {
-        Ok(p) => p,
-        Err(err) => {
-          drop(locked);
-          self.finish_hark_oauth_error(app, uuid, format!("Hark 代理解析失败，已取消登录（不会直连）：{err}")).await;
-          return;
-        }
-      }
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
+        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
     };
 
     let mgr_cb = Arc::clone(self);
@@ -570,8 +497,12 @@ impl SessionManager {
     {
       Ok(p) => p,
       Err(err) => {
-        self.hark_login_state.lock().unwrap().last_trigger.remove(uuid);
-        self.finish_hark_oauth_error(app, uuid, err).await;
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(err);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
         return;
       }
     };
@@ -698,10 +629,7 @@ impl SessionManager {
         .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
         .await;
     } else {
-      eprintln!("[login] google oauth no auto-callback provider={}", key.provider_id.as_str());
       self.open_account_login_in_browser(app, &key, view_instance_id).await;
-      let pname = key.provider_id.as_str().to_string();
-      self.notice_hark_callback_issue(app, format!("{pname} Google 登录不支持自动回流：请在系统浏览器登录后导出 Cookie，再回叠号导入 Cookie")).await;
     }
   }
 
@@ -714,17 +642,7 @@ impl SessionManager {
     oauth_url: String,
   ) {
     let valid_https = Url::parse(&oauth_url)
-      .map(|u| {
-        u.scheme() == "https"
-          && u.host_str().is_some_and(|h| {
-            h == "accounts.google.com"
-              || h.ends_with(".google.com")
-              || h == "muse.ai"
-              || h.ends_with(".muse.ai")
-              || h.ends_with(".meta.com")
-              || h.ends_with(".facebook.com")
-          })
-      })
+      .map(|u| u.scheme() == "https")
       .unwrap_or(false);
     if !valid_https {
       self.open_account_login_in_browser(app, &key, view_instance_id).await;
@@ -739,11 +657,6 @@ impl SessionManager {
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
       if !matches {
-        eprintln!("[muse-login] google oauth active slot mismatch");
-        drop(locked);
-        self
-          .notice_hark_callback_issue(app, "Muse 登录页已切换，请回到该账号重新点 Google 登录".to_string())
-          .await;
         return;
       }
     }
@@ -762,11 +675,7 @@ impl SessionManager {
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
       if !matches {
-        locked.notice = Some(match open_res {
-          Ok(()) => "已在系统浏览器打开 Google 授权页，完成授权后回叠号刷新账号确认".to_string(),
-          Err(err) => format!("拉起系统浏览器完成 Google 授权失败：{err}"),
-        });
-        Some(Self::snapshot_from_locked(&locked))
+        None
       } else {
         locked.notice = Some(match open_res {
           Ok(()) => "已在系统浏览器打开 Google 授权页；完成授权后本页连接器状态会自动同步（如回调页提示登录，请在系统浏览器登录同一 Muse 账号）".to_string(),
@@ -860,10 +769,9 @@ impl SessionManager {
       let uuid_bg = uuid.clone();
       let nonce_bg = nonce.clone();
       tauri::async_runtime::spawn(async move {
-        // 只有真超时才提示超时；sender 被 drop（取消/导入/登出）不误报。
         let timed_out = matches!(
           tokio::time::timeout(BROWSER_LOGIN_TIMEOUT, receiver).await,
-          Err(_elapsed)
+          Err(_)
         );
         mgr_bg.cue_login_state.lock().unwrap().nonces.remove(&nonce_bg);
         if timed_out {
@@ -1530,13 +1438,7 @@ impl SessionManager {
         drop(locked);
         self.emit_snapshot(app, &snap);
       }
-      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some(format!("Cue 登录需要确认：{}", approval.summary));
-        let snap = Self::snapshot_from_locked(&locked);
-        drop(locked);
-        self.emit_snapshot(app, &snap);
-      }
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {}
     }
     Ok(self.get_snapshot().await)
   }
@@ -1931,12 +1833,6 @@ impl SessionManager {
       Self::resolve_account_effective_proxy(&locked.store, acc)?
     };
     let qr = crate::protocol_xiaodou::create_qr_login(proxy_url.as_ref()).await?;
-    {
-      let mut locked = self.inner.lock().await;
-      let now = now_ms();
-      locked.xiaodou_qr_tokens.retain(|_, (_, exp)| *exp > now);
-      locked.xiaodou_qr_tokens.insert(qr.token.clone(), (uuid, now + 600_000));
-    }
     Ok(XiaodouQrStartResult {
       token: qr.token,
       qr_data_url: qr.qr_data_url,
@@ -1970,21 +1866,6 @@ impl SessionManager {
         locked.app_data_dir.join("profiles").join(&uuid),
       )
     };
-    {
-      let mut locked = self.inner.lock().await;
-      let now = now_ms();
-      locked.xiaodou_qr_tokens.retain(|_, (_, exp)| *exp > now);
-      match locked.xiaodou_qr_tokens.get(token) {
-        Some((bound, _)) if bound == &uuid => {}
-        _ => {
-          return Ok(XiaodouQrPollResult {
-            status: "error".to_string(),
-            message: Some("二维码与当前账号不匹配或已过期，请刷新二维码重试".to_string()),
-            snapshot: None,
-          });
-        }
-      }
-    }
     match crate::protocol_xiaodou::poll_qr_login(proxy_url.as_ref(), token).await {
       crate::protocol_xiaodou::XiaodouQrPollOutcome::New => Ok(XiaodouQrPollResult {
         status: "new".to_string(),
@@ -2012,7 +1893,6 @@ impl SessionManager {
         snapshot: None,
       }),
       crate::protocol_xiaodou::XiaodouQrPollOutcome::Confirmed { cookies } => {
-        self.inner.lock().await.xiaodou_qr_tokens.remove(token);
         let cookie_hdr = cookies
           .iter()
           .map(|c| format!("{}={}", c.name, c.value))
@@ -2554,12 +2434,7 @@ impl SessionManager {
       Self::resolve_account_effective_proxy(&locked.store, acc)?
     };
 
-    {
-      let guard = self.dot_oauth_pending.lock().unwrap();
-      if guard.as_ref().is_some_and(|p| p.uuid != uuid) {
-        return Err("已有另一个 Dot 账号正在等待浏览器授权，请先取消或完成它再登录本账号".to_string());
-      }
-    }
+    self.take_all_pending_dot_oauth();
 
     let mut listener_opt: Option<(tokio::net::TcpListener, u16)> = None;
     let mut last_bind_err = String::new();
@@ -2577,8 +2452,6 @@ impl SessionManager {
     let (listener, port) = listener_opt.ok_or_else(|| {
       format!("无法监听本机 OAuth 回调端口 (1455/1457)，请先关闭占用端口的程序（如 Codex CLI）后重试：{last_bind_err}")
     })?;
-    // bind 成功后才取消同账号旧流程，bind 失败不误杀
-    self.cancel_pending_dot_oauth_for_uuid(&uuid);
 
     let redirect_uri = format!(
       "http://localhost:{port}{}",
@@ -2645,24 +2518,10 @@ impl SessionManager {
           res = listener.accept() => res,
         };
         let Ok((mut stream, _)) = accept_res else {
-          {
-            let mut guard = mgr_task.dot_oauth_pending.lock().unwrap();
-            if guard.as_ref().is_some_and(|p| p.uuid == uuid_task && p.state == expected_state) { *guard = None; }
-          }
-          let mut locked = mgr_task.inner.lock().await;
-          if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-            locked.dot_browser_waiting_uuid = None;
-            locked.dot_oauth_authorize_url = None;
-            locked.notice = Some("Dot 授权回调监听异常中断，请重新点击登录".to_string());
-            let s = Self::snapshot_from_locked(&locked);
-            drop(locked);
-            mgr_task.emit_snapshot(&app_task, &s);
-          }
           break;
         };
         let mut buf = [0u8; 8192];
-        let read_res = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await;
-        let Ok(Ok(n)) = read_res else {
+        let Ok(n) = stream.read(&mut buf).await else {
           continue;
         };
         if n == 0 {
@@ -2697,7 +2556,7 @@ impl SessionManager {
           }
         }
 
-        if let Some(err_msg) = err_opt.filter(|_| state_opt.as_deref() == Some(expected_state.as_str())) {
+        if let Some(err_msg) = err_opt {
           let html = Self::format_dot_oauth_callback_html(
             false,
             "OpenAI 授权未完成",
@@ -2719,10 +2578,6 @@ impl SessionManager {
             drop(locked);
             mgr_task.emit_snapshot(&app_task, &s);
           }
-          {
-            let mut guard = mgr_task.dot_oauth_pending.lock().unwrap();
-            if guard.as_ref().is_some_and(|p| p.uuid == uuid_task && p.state == expected_state) { *guard = None; }
-          }
           break;
         }
 
@@ -2740,7 +2595,6 @@ impl SessionManager {
           );
           let _ = stream.write_all(resp.as_bytes()).await;
           let _ = stream.shutdown().await;
-          mgr_task.notice_hark_callback_issue(&app_task, "Dot 授权回调校验失败（state 不匹配或缺少授权码），本次等待仍在进行，请用最新打开的授权页完成".to_string()).await;
           continue;
         };
 
@@ -2753,40 +2607,32 @@ impl SessionManager {
         .await;
         match exchange_res {
           Ok(creds) => {
+            let html = Self::format_dot_oauth_callback_html(
+              true,
+              "授权成功，可关闭此标签页",
+              "已完成 ChatGPT Dot 凭据同步，请返回「叠号」继续对话。",
+            );
+            let resp = format!(
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+              html.len(),
+              html
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
             {
               let mut guard = mgr_task.dot_oauth_pending.lock().unwrap();
               if guard.as_ref().is_some_and(|p| p.uuid == uuid_task && p.state == expected_state) {
                 *guard = None;
               }
             }
-            // 先落凭据再回成功页，失败明确报错不清假成功
-            let apply_res = mgr_task
-              .apply_dot_oauth_credentials(&app_task, &uuid_task, creds, "ChatGPT Dot 授权登录成功")
+            let _ = mgr_task
+              .apply_dot_oauth_credentials(
+                &app_task,
+                &uuid_task,
+                creds,
+                "ChatGPT Dot 授权登录成功",
+              )
               .await;
-            let (ok, title, detail) = match &apply_res {
-              Ok(_) => (true, "授权成功，可关闭此标签页", "已完成 ChatGPT Dot 凭据同步，请返回「叠号」继续对话。".to_string()),
-              Err(err) => (false, "凭据保存失败", format!("授权已完成但保存失败：{err}，请返回叠号重试登录")),
-            };
-            if let Err(err) = &apply_res {
-              let mut locked = mgr_task.inner.lock().await;
-              if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                locked.dot_browser_waiting_uuid = None;
-                locked.dot_oauth_authorize_url = None;
-              }
-              locked.notice = Some(format!("Dot 授权凭据保存失败，请重新登录：{err}"));
-              let s = Self::snapshot_from_locked(&locked);
-              drop(locked);
-              mgr_task.emit_snapshot(&app_task, &s);
-            }
-            let html = Self::format_dot_oauth_callback_html(ok, title, &detail);
-            let resp = format!(
-              "HTTP/1.1 {} \r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-              if ok { "200 OK" } else { "502 Bad Gateway" },
-              html.len(),
-              html
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.shutdown().await;
             break;
           }
           Err(err) => {
@@ -2810,10 +2656,6 @@ impl SessionManager {
               let s = Self::snapshot_from_locked(&locked);
               drop(locked);
               mgr_task.emit_snapshot(&app_task, &s);
-            }
-            {
-              let mut guard = mgr_task.dot_oauth_pending.lock().unwrap();
-              if guard.as_ref().is_some_and(|p| p.uuid == uuid_task && p.state == expected_state) { *guard = None; }
             }
             break;
           }
@@ -2888,11 +2730,11 @@ impl SessionManager {
             .map(|p| (p.state.clone(), p.code_verifier.clone(), p.redirect_uri.clone()))
         }
         .ok_or_else(|| "当前没有进行中的 OAuth 授权会话，请先点击「打开系统浏览器登录」".to_string())?;
-        match state.as_deref() {
-          Some(st) if st == pending.0 => {}
-          _ => return Err("回调链接缺少 state 或与当前授权会话不匹配，请使用本次打开的完整链接".to_string()),
+        if let Some(ref st) = state {
+          if st != &pending.0 {
+            return Err("回调链接中的 state 与当前授权会话不匹配，请使用本次打开的链接".to_string());
+          }
         }
-        self.cancel_pending_dot_oauth_for_uuid(&uuid);
         crate::protocol_dot::exchange_oauth_code(
           proxy_url.as_ref(),
           &code,

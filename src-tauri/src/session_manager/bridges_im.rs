@@ -1,275 +1,5 @@
 use super::*;
 
-use std::collections::HashMap as StdHashMap;
-use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering as StdOrdering};
-use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
-
-// ---- Dispatch group whitelist guard (TOCTOU) ------------------------------
-// A dispatch group run checks member whitelist once before sending, but
-// later rounds (commander worker dispatch, A2A relay hops, failover)
-// recompute eligible members from the CURRENT group roster: a
-// non-whitelist member (api/cli external, grok/instinct/custom-*) added
-// mid-run would receive the dispatch prompt in a later round. While a
-// guard entry for the group is live, collect_group_eligible_members_locked
-// excludes non-dispatch-allowed members, so every round's dispatch
-// re-checks the whitelist at dispatch time. Entries are
-// (token, expiry_ms); a run that finishes cleanly removes its entry, a
-// cancelled/timed-out run leaves it until expiry because already
-// dispatched member turns may keep running (residual) and their later
-// rounds must stay filtered. Side effect, bounded by expiry: manual
-// sends to the same group during the guard window also skip
-// non-whitelist members.
-static DISPATCH_GUARDED_GROUPS: StdOnceLock<StdMutex<StdHashMap<String, Vec<(u64, u64)>>>> =
-  StdOnceLock::new();
-static DISPATCH_GUARD_SEQ: StdAtomicU64 = StdAtomicU64::new(1);
-/// How long the guard outlives a cancelled/timed-out wait.
-const DISPATCH_GUARD_RESIDUAL_MS: u64 = 900_000;
-
-fn dispatch_guarded_groups() -> &'static StdMutex<StdHashMap<String, Vec<(u64, u64)>>> {
-  DISPATCH_GUARDED_GROUPS.get_or_init(|| StdMutex::new(StdHashMap::new()))
-}
-
-pub(super) fn dispatch_group_guarded(group_id: &str) -> bool {
-  // Fail-closed on lock poisoning: a poisoned registry can no longer prove
-  // which groups are guarded, so treat every group as guarded and let
-  // collect_group_eligible_members_locked exclude non-whitelist members
-  // instead of failing open and letting them receive a dispatch prompt.
-  let Ok(mut map) = dispatch_guarded_groups().lock() else {
-    return true;
-  };
-  let now = now_ms();
-  match map.get_mut(group_id) {
-    Some(entries) => {
-      entries.retain(|(_, expiry)| *expiry > now);
-      let live = !entries.is_empty();
-      if !live {
-        map.remove(group_id);
-      }
-      live
-    }
-    None => false,
-  }
-}
-
-/// Append generated media to a dispatch result as a structured block the
-/// assistant-side helper can extract and download. Protocol replies carry
-/// media separately from text; without this the dispatch result dropped
-/// every generated video/file. Only http(s) URLs travel: the Worker caps
-/// results at 100k chars, so inline data: media (Muse daemon files are
-/// fetched as base64, up to 25MB) is reported by kind/name/size with
-/// `inline:true` and no URL instead of blowing the cap.
-fn append_dispatch_media_block(
-  text: String,
-  media: &[crate::storage::GroupMediaAttachment],
-) -> String {
-  if media.is_empty() {
-    return text;
-  }
-  let mut lines: Vec<String> = Vec::new();
-  let mut seen: Vec<String> = Vec::new();
-  for item in media.iter().take(12) {
-    let url = item.url.trim();
-    let is_http = (url.starts_with("https://") || url.starts_with("http://"))
-      && url.len() <= 4000
-      && !url.contains(char::is_whitespace);
-    if is_http {
-      if seen.iter().any(|u| u == url) {
-        continue;
-      }
-      seen.push(url.to_string());
-    }
-    let size = item.size_bytes.or_else(|| {
-      url.strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,"))
-        .map(|(_, b64)| (b64.len() as u64 / 4) * 3)
-    });
-    let entry = serde_json::json!({
-      "kind": item.kind,
-      "url": if is_http { Some(url) } else { None },
-      "inline": !is_http,
-      "mime": item.mime_type,
-      "name": item.name,
-      "size_bytes": size,
-    });
-    lines.push(entry.to_string());
-  }
-  if lines.is_empty() {
-    return text;
-  }
-  format!(
-    "{text}\n\n<<<DISPATCH-MEDIA>>>\n{}\n<<<END-DISPATCH-MEDIA>>>",
-    lines.join("\n")
-  )
-}
-
-struct DispatchGroupGuard {
-  group_id: String,
-  token: u64,
-  completed: bool,
-}
-
-impl DispatchGroupGuard {
-  /// Fail-closed: if the registry lock is poisoned the guard entry cannot
-  /// be installed, so the dispatch must be refused rather than run
-  /// unguarded (later rounds could then reach non-whitelist members).
-  fn register(group_id: &str, ttl_ms: u64) -> Result<Self, String> {
-    let token = DISPATCH_GUARD_SEQ.fetch_add(1, StdOrdering::SeqCst);
-    let mut map = dispatch_guarded_groups().lock().map_err(|_| {
-      "派活白名单 guard 注册表锁已中毒，拒绝派发（fail-closed）".to_string()
-    })?;
-    map
-      .entry(group_id.to_string())
-      .or_default()
-      .push((token, now_ms().saturating_add(ttl_ms)));
-    drop(map);
-    Ok(Self {
-      group_id: group_id.to_string(),
-      token,
-      completed: false,
-    })
-  }
-
-  /// The run finished and no dispatched work remains: lift the guard now
-  /// instead of at expiry.
-  fn mark_completed(&mut self) {
-    self.completed = true;
-  }
-}
-
-impl Drop for DispatchGroupGuard {
-  fn drop(&mut self) {
-    // Poisoned lock: the entry stays and dispatch_group_guarded reports
-    // guarded=true for every group, so filtering stays fail-closed.
-    let Ok(mut map) = dispatch_guarded_groups().lock() else {
-      return;
-    };
-    if let Some(entries) = map.get_mut(&self.group_id) {
-      if self.completed {
-        entries.retain(|(token, _)| *token != self.token);
-      } else {
-        // Cancel/timeout: residual rounds may still dispatch; keep this
-        // entry filtering for a bounded residual window.
-        let expiry = now_ms().saturating_add(DISPATCH_GUARD_RESIDUAL_MS);
-        for (token, exp) in entries.iter_mut() {
-          if *token == self.token {
-            *exp = (*exp).max(expiry);
-          }
-        }
-      }
-      if entries.is_empty() {
-        map.remove(&self.group_id);
-      }
-    }
-  }
-}
-
-/// Assistant messages belonging to one dispatched task, sliced by
-/// task.user_msg_id instead of by position between user messages: residual
-/// replies from an older task that land after this task's user message
-/// (late worker/summary/followup pushes) must not leak into this round,
-/// and this task's later-round messages pushed after a newer user message
-/// must not be cut off. Task-less followups (note/desktop/dot
-/// continuations) belong to the round only via their reply_to chain to a
-/// task message; a followup carrying another task's user_msg_id is never
-/// adopted.
-#[cfg(desktop)]
-fn collect_task_round_messages<'a>(
-  group: &'a GroupChatRecord,
-  user_msg_id: &str,
-) -> Vec<&'a GroupChatMessage> {
-  let mut included: HashSet<&str> = HashSet::new();
-  for message in &group.messages {
-    if message.role == "assistant"
-      && message
-        .task
-        .as_ref()
-        .is_some_and(|task| task.user_msg_id == user_msg_id)
-    {
-      included.insert(message.id.as_str());
-    }
-  }
-  loop {
-    let mut grew = false;
-    for message in &group.messages {
-      if message.role != "assistant" || included.contains(message.id.as_str()) {
-        continue;
-      }
-      let task_matches = match message.task.as_ref() {
-        None => true,
-        Some(task) => task.user_msg_id == user_msg_id,
-      };
-      if task_matches
-        && message
-          .reply_to_id
-          .as_deref()
-          .is_some_and(|parent| included.contains(parent))
-      {
-        included.insert(message.id.as_str());
-        grew = true;
-      }
-    }
-    if !grew {
-      break;
-    }
-  }
-  group
-    .messages
-    .iter()
-    .filter(|message| included.contains(message.id.as_str()))
-    .collect()
-}
-
-/// Render finished round replies for the wait caller. In Summary mode a
-/// commander/review summary is the final answer only when it is the last
-/// finished reply: an earlier round's summary followed by newer finished
-/// worker replies is stale, so fall through to the full listing instead of
-/// reusing it as the final result.
-#[cfg(desktop)]
-fn format_round_result(
-  finished_replies: Vec<(String, Option<String>, String)>,
-  reply_mode: crate::storage::ImChannelReplyMode,
-) -> Option<String> {
-  if finished_replies.is_empty() {
-    return None;
-  }
-  if reply_mode == crate::storage::ImChannelReplyMode::Summary {
-    if let Some((speaker, stage, text)) = finished_replies.last() {
-      if stage
-        .as_deref()
-        .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
-      {
-        return Some(format!("[{speaker} · 汇总]\n{text}"));
-      }
-    }
-  }
-  if finished_replies.len() == 1 {
-    return Some(finished_replies.into_iter().next().unwrap().2);
-  }
-  Some(
-    finished_replies
-      .into_iter()
-      .map(|(speaker, stage, text)| match stage {
-        Some(s) if !s.trim().is_empty() => format!("【{speaker} · {s}】\n{text}"),
-        _ => format!("【{speaker}】\n{text}"),
-      })
-      .collect::<Vec<_>>()
-      .join("\n\n---\n\n"),
-  )
-}
-
-/// Single exit for partial-result labelling: every timeout/cancel return
-/// path (summary reuse, single reply, multi-reply listing, cancel) goes
-/// through here so a partial result is never reported as a clean done.
-/// The dispatch bridge detects partials by the "[超时返回" prefix.
-#[cfg(desktop)]
-fn annotate_partial_result(body: String, reason: &str) -> String {
-  if body.starts_with("[超时返回") {
-    body
-  } else {
-    format!("[超时返回：{reason}]\n\n{body}")
-  }
-}
-
 impl SessionManager {
   #[cfg(desktop)]
   pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
@@ -324,7 +54,6 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-    fresh_session: bool,
   ) -> Result<String, String> {
     let uuid = if provider_id.is_external() {
       let trimmed = raw_uuid.trim();
@@ -466,7 +195,6 @@ impl SessionManager {
               attachments,
               progress_tx.clone(),
               None,
-              fresh_session,
             )
             .await
         } else if key.provider_id.is_xiaodou() {
@@ -519,12 +247,7 @@ impl SessionManager {
     };
 
     match outcome {
-      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(if fresh_session {
-        // Dispatch path: carry generated media URLs back with the text.
-        append_dispatch_media_block(reply.text, &reply.media)
-      } else {
-        reply.text
-      }),
+      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
         self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
         Err(msg)
@@ -653,32 +376,6 @@ impl SessionManager {
       .store
       .group_chats
       .iter()
-      .map(|g| {
-        let mode = match g.workflow_mode {
-          GroupWorkflowMode::Parallel => "并发问答",
-          GroupWorkflowMode::Review => "协作评审",
-          GroupWorkflowMode::A2aRelay => "AI互传接力",
-          GroupWorkflowMode::Commander => "指挥官统筹",
-        };
-        (g.id.clone(), g.name.clone(), mode)
-      })
-      .collect()
-  }
-
-  /// Group summaries safe to advertise to the dispatch bridge: excludes any
-  /// group containing a non-whitelist member (external api/cli or
-  /// grok/instinct/custom-*), matching the execution-time rejection in
-  /// dispatch_im_inbound_to_group_wait(reject_external_members=true).
-  #[cfg(desktop)]
-  pub(crate) async fn list_dispatchable_group_summaries(
-    &self,
-  ) -> Vec<(String, String, &'static str)> {
-    let locked = self.inner.lock().await;
-    locked
-      .store
-      .group_chats
-      .iter()
-      .filter(|g| g.members.iter().all(|m| m.provider_id.is_dispatch_allowed()))
       .map(|g| {
         let mode = match g.workflow_mode {
           GroupWorkflowMode::Parallel => "并发问答",
@@ -997,114 +694,7 @@ impl SessionManager {
     reply_mode: crate::storage::ImChannelReplyMode,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
   ) -> Result<String, String> {
-    // Manual IM path defaults: 180s deadline, ~1.2s idle finish.
-    self
-      .dispatch_im_inbound_to_group_wait(
-        app, group_id, sender_label, content, target_members, reply_mode,
-        cancel_rx, 180, 3, false,
-      )
-      .await
-  }
-
-  /// Snapshot of one task's round: (has_active, any_replies,
-  /// finished_replies, first_err), sliced by task.user_msg_id via
-  /// collect_task_round_messages so older rounds never leak in.
-  #[cfg(desktop)]
-  async fn task_round_snapshot(
-    &self,
-    group_id: &str,
-    user_msg_id: &str,
-  ) -> Result<(bool, bool, Vec<(String, Option<String>, String)>, Option<String>), String> {
-    let locked = self.inner.lock().await;
-    let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
-      return Err("目标群聊已被删除".to_string());
-    };
-    if !grp.messages.iter().any(|m| m.id == user_msg_id) {
-      return Err("未找到已派发的群聊消息".to_string());
-    }
-    let round_msgs = collect_task_round_messages(grp, user_msg_id);
-    let active = round_msgs.iter().any(|m| {
-      matches!(
-        m.status,
-        GroupReplyStatus::Queued
-          | GroupReplyStatus::Sending
-          | GroupReplyStatus::Streaming
-          | GroupReplyStatus::WaitingApproval
-      )
-    });
-    // A done commander plan/summary carrying a dispatch for the next round
-    // (has_dispatch) with no higher-hop round message yet means the flow
-    // is between rounds, not finished: do not idle-finish on the stale
-    // summary. If the pipeline died before creating workers, the deadline
-    // returns it as an annotated partial instead.
-    let pending_dispatch = round_msgs.iter().any(|m| {
-      m.status == GroupReplyStatus::Done
-        && m.task.as_ref().is_some_and(|task| task.has_dispatch)
-        && !round_msgs.iter().any(|other| other.hop_depth > m.hop_depth)
-    });
-    let active = active || pending_dispatch;
-    let done_list: Vec<(String, Option<String>, String)> = round_msgs
-      .iter()
-      .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
-      .map(|m| {
-        (
-          m.sender_name.clone(),
-          m.stage_label.clone(),
-          m.content.trim().to_string(),
-        )
-      })
-      .collect();
-    let err_opt = round_msgs
-      .iter()
-      .find(|m| matches!(m.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth))
-      .and_then(|m| m.error.clone());
-    Ok((active, !round_msgs.is_empty(), done_list, err_opt))
-  }
-
-  /// Group dispatch with caller-tuned wait. Dispatch bridge passes a long
-  /// deadline/idle window so commander multi-round flows are not cut off,
-  /// and reject_external_members=true so API/CLI members never run via dispatch.
-  #[cfg(desktop)]
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) async fn dispatch_im_inbound_to_group_wait(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    group_id: &str,
-    sender_label: &str,
-    content: &str,
-    target_members: Option<Vec<AccountKey>>,
-    reply_mode: crate::storage::ImChannelReplyMode,
-    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-    deadline_secs: u64,
-    idle_ticks_needed: u32,
-    reject_external_members: bool,
-  ) -> Result<String, String> {
-    if reject_external_members {
-      let locked = self.inner.lock().await;
-      if let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
-        if grp.members.iter().any(|m| !m.provider_id.is_dispatch_allowed()) {
-          return Err(
-            "该群含非白名单成员（API/CLI 外部成员或 grok/instinct/custom 等），直调派活拒绝执行（安全边界）"
-              .to_string(),
-          );
-        }
-      }
-    }
-    // Register the whitelist guard before dispatching: from here on every
-    // round's eligible-member computation excludes non-whitelist members,
-    // including any added mid-run (see DispatchGroupGuard). TTL covers the
-    // wait deadline plus slack; Drop extends it on cancel/timeout.
-    // Fail-closed: a poisoned guard registry refuses the dispatch here,
-    // before anything is sent.
-    let mut dispatch_guard = if reject_external_members {
-      Some(DispatchGroupGuard::register(
-        group_id,
-        deadline_secs.max(10).saturating_mul(1000).saturating_add(60_000),
-      )?)
-    } else {
-      None
-    };
-    let (_, user_msg_id) = match self
+    let (_, user_msg_id) = self
       .send_group_message_inner(
         app,
         group_id.to_string(),
@@ -1114,53 +704,62 @@ impl SessionManager {
         Some(sender_label.to_string()),
         None,
         None,
-        // Dispatch path: inline @mentions in the task body must not hijack
-        // routing past the commander/workflow. Manual IM sends
-        // (reject_external_members=false) keep @ routing unchanged.
-        reject_external_members,
       )
-      .await
-    {
-      Ok(v) => v,
-      Err(e) => {
-        // Nothing was dispatched: lift the guard immediately.
-        if let Some(guard) = dispatch_guard.as_mut() {
-          guard.mark_completed();
-        }
-        return Err(e);
-      }
-    };
+      .await?;
 
-    let deadline =
-      tokio::time::Instant::now() + std::time::Duration::from_secs(deadline_secs.max(10));
-    let mut idle_ticks = 0u32;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mut idle_ticks = 0u8;
 
     loop {
-      let cancelled = tokio::select! {
-        _ = &mut cancel_rx => true,
-        _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => false,
-      };
-      if cancelled {
-        // Cancel keeps the partial labelling: finished replies of THIS
-        // task round are returned (as an error, so the caller still
-        // reports cancelled, never a fake done) with the same
-        // "[超时返回" annotation as a deadline partial. The guard is not
-        // marked completed: residual rounds stay whitelist-filtered.
-        if let Ok((_, _, finished_replies, _)) =
-          self.task_round_snapshot(group_id, &user_msg_id).await
-        {
-          if let Some(body) = format_round_result(finished_replies, reply_mode) {
-            return Err(annotate_partial_result(
-              body,
-              "任务已取消，以下为取消时已完成的部分结果，群内可能仍在执行",
-            ));
-          }
-        }
-        return Err("任务已取消".to_string());
+      tokio::select! {
+        _ = &mut cancel_rx => return Err("任务已取消".to_string()),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
       }
 
-      let (has_active, any_replies, finished_replies, first_err) =
-        self.task_round_snapshot(group_id, &user_msg_id).await?;
+      let (has_active, any_replies, finished_replies, first_err) = {
+        let locked = self.inner.lock().await;
+        let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
+          return Err("目标群聊已被删除".to_string());
+        };
+        let Some(u_pos) = grp.messages.iter().position(|m| m.id == user_msg_id) else {
+          return Err("未找到已派发的群聊消息".to_string());
+        };
+        let tail = &grp.messages[u_pos + 1..];
+        let end_idx = tail
+          .iter()
+          .position(|m| m.role == "user")
+          .unwrap_or(tail.len());
+        let round_msgs: Vec<&GroupChatMessage> = tail[..end_idx]
+          .iter()
+          .filter(|m| m.role == "assistant")
+          .collect();
+
+        let active = round_msgs.iter().any(|m| {
+          matches!(
+            m.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::WaitingApproval
+          )
+        });
+        let done_list: Vec<(String, Option<String>, String)> = round_msgs
+          .iter()
+          .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
+          .map(|m| {
+            (
+              m.sender_name.clone(),
+              m.stage_label.clone(),
+              m.content.trim().to_string(),
+            )
+          })
+          .collect();
+        let err_opt = round_msgs
+          .iter()
+          .find(|m| matches!(m.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth))
+          .and_then(|m| m.error.clone());
+        (active, !round_msgs.is_empty(), done_list, err_opt)
+      };
 
       if !has_active && any_replies {
         idle_ticks = idle_ticks.saturating_add(1);
@@ -1168,33 +767,38 @@ impl SessionManager {
         idle_ticks = 0;
       }
 
-      // Idle finish wins over a deadline crossed in the same tick: the
-      // round is complete, so no partial annotation and the guard lifts.
-      // A deadline hit before the idle window is a partial result on
-      // EVERY return shape (summary, single reply, listing) and is always
-      // annotated as such.
-      let idle_finished = idle_ticks >= idle_ticks_needed.max(1);
-      let timed_out = !idle_finished && tokio::time::Instant::now() >= deadline;
-      if idle_finished || timed_out {
-        if idle_finished {
-          if let Some(guard) = dispatch_guard.as_mut() {
-            guard.mark_completed();
-          }
-        }
-        let Some(body) = format_round_result(finished_replies, reply_mode) else {
+      if idle_ticks >= 3 || tokio::time::Instant::now() >= deadline {
+        if finished_replies.is_empty() {
           if let Some(err) = first_err {
             return Err(err);
           }
           return Err("群聊成员暂未返回有效回复".to_string());
-        };
-        return Ok(if timed_out {
-          annotate_partial_result(
-            body,
-            "以下为截止时已完成的部分结果，群内可能仍在执行",
-          )
-        } else {
-          body
-        });
+        }
+
+        if reply_mode == crate::storage::ImChannelReplyMode::Summary {
+          if let Some((speaker, _, text)) = finished_replies.iter().rev().find(|(_, stg, _)| {
+            stg
+              .as_deref()
+              .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
+          }) {
+            return Ok(format!("[{speaker} · 汇总]\n{text}"));
+          }
+          if finished_replies.len() == 1 {
+            return Ok(finished_replies[0].2.clone());
+          }
+        } else if finished_replies.len() == 1 {
+          return Ok(finished_replies[0].2.clone());
+        }
+
+        let formatted = finished_replies
+          .into_iter()
+          .map(|(speaker, stage, text)| match stage {
+            Some(s) if !s.trim().is_empty() => format!("【{speaker} · {s}】\n{text}"),
+            _ => format!("【{speaker}】\n{text}"),
+          })
+          .collect::<Vec<_>>()
+          .join("\n\n---\n\n");
+        return Ok(formatted);
       }
     }
   }
@@ -1320,74 +924,6 @@ impl SessionManager {
       .sync_channels(Arc::clone(self), app.clone(), all_channels.clone());
     let statuses = self.im_channels.statuses(&all_channels);
     Ok((snap, statuses))
-  }
-
-
-  #[cfg(desktop)]
-  pub fn autostart_intent(&self) -> bool {
-    self.autostart_intent.load(std::sync::atomic::Ordering::SeqCst)
-  }
-
-  #[cfg(desktop)]
-  pub async fn set_autostart_intent(&self, enabled: bool) -> Result<(), String> {
-    {
-      let mut locked = self.inner.lock().await;
-      locked.store.settings.autostart_enabled = enabled;
-      locked.persist_metadata()?;
-      self.mark_store_dirty();
-    }
-    self
-      .autostart_intent
-      .store(enabled, std::sync::atomic::Ordering::SeqCst);
-    Ok(())
-  }
-
-  #[cfg(desktop)]
-  pub async fn get_dispatch_status(&self) -> crate::storage::DispatchBridgeStatus {
-    self.dispatch_bridge.status()
-  }
-
-  #[cfg(desktop)]
-  pub async fn save_dispatch_config(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    mut cfg: crate::storage::DispatchBridgeConfig,
-  ) -> Result<(ManagerSnapshot, crate::storage::DispatchBridgeStatus), String> {
-    cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
-    cfg.token = cfg.token.trim().to_string();
-    cfg.poll_interval_secs = cfg.poll_interval_secs.clamp(3, 60);
-    if cfg.clear_token {
-      // Explicit clear from settings UI: drop stored token and disable
-      // (enabled without token is invalid). Consume the flag.
-      cfg.token.clear();
-      cfg.enabled = false;
-      cfg.clear_token = false;
-    } else if cfg.token.is_empty() {
-      // Settings UI never receives the stored token (snapshot masks it);
-      // an empty field means "keep the existing desktop token" — including
-      // when saving while disabled, which must not wipe a good token.
-      let locked = self.inner.lock().await;
-      cfg.token = locked.store.settings.dispatch_bridge.token.clone();
-    }
-    cfg.token_set = !cfg.token.is_empty();
-    if cfg.enabled {
-      cfg.server_url = crate::dispatch_bridge::validate_dispatch_url(&cfg.server_url)?;
-      if cfg.token.len() < 24 {
-        return Err("启用直调派活前请填写桌面侧 token（至少 24 位）".to_string());
-      }
-    }
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      locked.store.settings.dispatch_bridge = cfg.clone();
-      locked.persist_metadata()?;
-      self.mark_store_dirty();
-      Self::snapshot_from_locked(&locked)
-    };
-    self.emit_snapshot(app, &snap);
-    self
-      .dispatch_bridge
-      .sync_with_config(Arc::clone(self), app.clone(), cfg);
-    Ok((snap, self.dispatch_bridge.status()))
   }
 
   #[cfg(desktop)]
