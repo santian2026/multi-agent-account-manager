@@ -52,6 +52,11 @@ const XIAODOU_SESSION_KEYS: &[&str] = &[
   "session_id",
 ];
 
+/// 豆包网页端登录票据（Gemini 核对 + 用户导出实见 d_ticket）。
+/// 只作「有登录态」标记：其值与 sessionid 不是一回事，绝不能拿它
+/// 冒充 sessionid 补齐三件套，导入时原样写入、服务端验活兜底。
+const XIAODOU_TICKET_KEYS: &[&str] = &["d_ticket", "d_session_id"];
+
 fn clean_session_value(raw: &str) -> Option<String> {
   let decoded = raw
     .trim()
@@ -83,8 +88,8 @@ fn clean_session_value(raw: &str) -> Option<String> {
   }
 }
 
-pub fn extract_xiaodou_session(cookie_header: &str) -> Option<String> {
-  for key in XIAODOU_SESSION_KEYS {
+fn extract_session_by_keys(cookie_header: &str, keys: &[&str]) -> Option<String> {
+  for key in keys {
     for part in cookie_header.split([';', '\n', '\r']) {
       let trimmed = part.trim().trim_start_matches("Cookie:").trim();
       if let Some((k, v)) = trimmed.split_once('=') {
@@ -97,6 +102,17 @@ pub fn extract_xiaodou_session(cookie_header: &str) -> Option<String> {
     }
   }
   None
+}
+
+/// 真会话 token（可同值补齐 sessionid/sid_tt/sessionid_ss 三件套）。
+pub fn extract_xiaodou_canonical_session(cookie_header: &str) -> Option<String> {
+  extract_session_by_keys(cookie_header, XIAODOU_SESSION_KEYS)
+}
+
+/// 有无登录态：真会话优先，其次 d_ticket/d_session_id 票据标记。
+pub fn extract_xiaodou_session(cookie_header: &str) -> Option<String> {
+  extract_xiaodou_canonical_session(cookie_header)
+    .or_else(|| extract_session_by_keys(cookie_header, XIAODOU_TICKET_KEYS))
 }
 
 /// 已读到的 Cookie 名清单（只记名不记值），供「缺少登录 Cookie」报错定位：
@@ -121,7 +137,7 @@ pub fn missing_xiaodou_session_message(cookie_header: &str) -> String {
     "缺少小豆（豆包）登录 Cookie（未读到任何 Cookie）".to_string()
   } else {
     format!(
-      "缺少小豆（豆包）登录 Cookie（已读到 {} 个 Cookie 名：{}；导出里需含 sessionid，请确认 Chrome 已登录豆包后重新 Copy 全部 Cookie）",
+      "缺少小豆（豆包）登录 Cookie（已读到 {} 个 Cookie 名：{}；导出里需含 sessionid 或 d_ticket，请确认 Chrome 已登录豆包后重新 Copy 全部 Cookie）",
       names.len(),
       names.join(",")
     )
@@ -2211,6 +2227,20 @@ mod tests {
       Some("ucp_tok".to_string())
     );
     assert_eq!(extract_xiaodou_session("sessionid=null; sid_tt="), None);
+    // d_ticket/d_session_id 只作登录标记认，值不冒充 sessionid
+    assert_eq!(
+      extract_xiaodou_session("ttwid=abc; d_ticket=ticket_1"),
+      Some("ticket_1".to_string())
+    );
+    assert_eq!(
+      extract_xiaodou_session("d_session_id=dsess_1; ttwid=abc"),
+      Some("dsess_1".to_string())
+    );
+    assert_eq!(extract_xiaodou_canonical_session("d_ticket=ticket_1"), None);
+    assert_eq!(
+      extract_xiaodou_session("d_ticket=ticket_1; sessionid=sess_9"),
+      Some("sess_9".to_string())
+    );
     assert!(missing_xiaodou_session_message("ttwid=abc; hook_slardar_session_id=x")
       .contains("hook_slardar_session_id"));
   }

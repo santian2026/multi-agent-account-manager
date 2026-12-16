@@ -1922,15 +1922,19 @@ impl SessionManager {
         .map(|c| format!("{}={}", c.name, c.value))
         .collect::<Vec<_>>()
         .join("; ");
-      let Some(session) = crate::protocol_xiaodou::extract_xiaodou_session(&header) else {
+      if crate::protocol_xiaodou::extract_xiaodou_session(&header).is_none() {
         return Err(format!(
           "{}。未写入，请重新导出后再导入",
           crate::protocol_xiaodou::missing_xiaodou_session_message(&header)
         ));
-      };
+      }
       // 补齐 sessionid/sid_tt/sessionid_ss 三件套（同值）：导出常只带其一，
       // 协议端与网页端认的名不完全一致，缺哪个补哪个。
+      // 只有 d_ticket/d_session_id 时不补：票据值不是 sessionid，
+      // 冒充写入会毒化登录态，原样写票据、服务端验活。
+      let session = crate::protocol_xiaodou::extract_xiaodou_canonical_session(&header);
       for name in ["sessionid", "sid_tt", "sessionid_ss"] {
+        let Some(session) = &session else { break };
         if !specs.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
           specs.push(platform::ImportedCookieSpec {
             name: name.to_string(),
