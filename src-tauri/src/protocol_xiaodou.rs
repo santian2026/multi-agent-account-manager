@@ -1525,6 +1525,10 @@ fn build_qr_http_client(proxy_url: Option<&url::Url>) -> Result<reqwest::Client,
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造扫码代理失败: {e}"))?;
     builder = builder.proxy(proxy);
+  } else {
+    // 豆包是国内站：未给账号配代理时强制直连，不吃系统代理
+    // （用户开着节点工具时系统代理会把豆包请求绕到国外，触发 2156 风控）。
+    builder = builder.no_proxy();
   }
   builder
     .build()
