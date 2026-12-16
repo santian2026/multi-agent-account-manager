@@ -15,6 +15,24 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<String, String> {
+    // WebView readback first; empty/error falls back to the on-disk
+    // snapshot (import or last confirmed-online probe) for every
+    // provider, so one empty readback never reads as logged out.
+    match self.read_protocol_cookie_header_webview(app, key).await {
+      Ok(header) if !header.trim().is_empty() => Ok(header),
+      Ok(header) => Ok(self.load_cookie_fallback(key).await.unwrap_or(header)),
+      Err(err) => match self.load_cookie_fallback(key).await {
+        Some(saved) => Ok(saved),
+        None => Err(err),
+      },
+    }
+  }
+
+  async fn read_protocol_cookie_header_webview(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+  ) -> Result<String, String> {
     if key.provider_id.is_cue() {
       return self.read_cue_cookie_header_for_key(app, key).await;
     }
@@ -196,6 +214,7 @@ impl SessionManager {
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          self.snapshot_cookie_fallback(&key, &cookie_header).await;
           let resolved_id = st.email.or(st.name);
           let _ = self
             .apply_detected_metadata(
@@ -256,6 +275,7 @@ impl SessionManager {
     } else if key.provider_id.is_muse() {
       match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          self.snapshot_cookie_fallback(&key, &cookie_header).await;
           let _ = self
             .apply_detected_metadata(
               app,
@@ -315,6 +335,7 @@ impl SessionManager {
     } else if key.provider_id.is_xiaodou() {
       match crate::protocol_xiaodou::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          self.snapshot_cookie_fallback(&key, &cookie_header).await;
           let resolved_id = st.name.or(st.mobile);
           let _ = self
             .apply_detected_metadata(
@@ -381,6 +402,7 @@ impl SessionManager {
       .await
       {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          self.snapshot_cookie_fallback(&key, &cookie_header).await;
           let (dot_avatar, dot_quota) = tokio::join!(
             crate::protocol_dot::fetch_dot_avatar_data_url(
               proxy_url.as_ref(),

@@ -13146,6 +13146,25 @@ body.wx-col-resizing * {
   color: var(--wx-text);
 }
 
+.topbar-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+.topbar-badge-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #e5484d;
+  flex: none;
+}
 .lg-topbar-chip.active {
   background: color-mix(in srgb, var(--primary) 14%, transparent);
   color: var(--primary);

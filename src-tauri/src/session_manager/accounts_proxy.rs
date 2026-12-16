@@ -1731,13 +1731,13 @@ impl SessionManager {
     profile_dir: &Path,
     specs: &[platform::ImportedCookieSpec],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
-    // 豆包/Cue 兜底落盘（见 save_cookie_specs_file）：先存再写 WebView，
-    // WebView 没落盘时读取走这份，不再报「未读到任何 Cookie」或刚导入就掉线。
-    if key.provider_id.is_xiaodou() {
-      Self::save_cookie_specs_file(profile_dir, "xiaodou-cookies.json", specs);
-    } else if key.provider_id.is_cue() {
-      Self::save_cookie_specs_file(profile_dir, "cue-cookies.json", specs);
-    }
+    // 全部 provider 兜底落盘：先存再写 WebView，WebView 没落盘/
+    // 重启回读为空时读取走这份，不再误判登录态失效。
+    Self::save_cookie_specs_file(
+      profile_dir,
+      &Self::cookie_fallback_file_name(&key.provider_id),
+      specs,
+    );
     #[cfg(target_os = "macos")]
     {
       let _ = (url, proxy_raw, profile_dir);
@@ -2160,6 +2160,7 @@ impl SessionManager {
       self.cancel_dot_watchers_for_account(&uuid);
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
+    self.delete_cookie_fallback(&key).await;
 
     let (closed_desktop_view, removed_via_relay, profile_dir_for_dot) = {
       let mut locked = self.inner.lock().await;

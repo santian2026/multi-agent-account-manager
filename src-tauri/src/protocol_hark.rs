@@ -1,5 +1,6 @@
 use crate::protocol_client::{
-  build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
+  build_protocol_http_client, extract_markdown_media, fetch_media_as_data_url,
+  DirectUploadAttachment, ProtocolOutcome,
   ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail};
@@ -954,7 +955,7 @@ async fn resolve_hark_media_items(
   }
   let mut presign_keys = Vec::new();
   for item in items {
-    let has_direct = hark_str_field(item, &["downloadUrl", "url"]).is_some();
+    let has_direct = hark_str_field(item, &["downloadUrl", "download_url", "publicUrl", "signedUrl", "fileUrl", "videoUrl", "url"]).is_some();
     if !has_direct {
       if let Some(k) = hark_str_field(item, &["s3Key", "s3_key"]) {
         presign_keys.push(k.to_string());
@@ -970,7 +971,7 @@ async fn resolve_hark_media_items(
       break;
     }
     let s3_key = hark_str_field(item, &["s3Key", "s3_key"]);
-    let raw_url = hark_str_field(item, &["downloadUrl", "url"])
+    let raw_url = hark_str_field(item, &["downloadUrl", "download_url", "publicUrl", "signedUrl", "fileUrl", "videoUrl", "url"])
       .or_else(|| s3_key.and_then(|k| presigned.get(k).map(String::as_str)))
       .or_else(|| {
         hark_str_field(item, &["previewUrl", "preview_url"]).filter(|u| {
@@ -999,7 +1000,7 @@ async fn resolve_hark_media_items(
 
     let mut mime = hark_str_field(item, &["mediaType", "mimeType", "contentType", "mime_type"])
       .map(ToString::to_string);
-    let name = hark_str_field(item, &["name", "filename", "path"])
+    let name = hark_str_field(item, &["name", "filename", "fileName", "file_name", "path"])
       .map(ToString::to_string)
       .or_else(|| {
         s3_key
@@ -1319,7 +1320,13 @@ async fn poll_hark_reply(
         }
         HarkPollDecision::Error(msg) => return ProtocolOutcome::FallbackWebView(msg),
         HarkPollDecision::Complete(text, media_items) => {
-          let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+          let mut media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+          // Text-carried media (markdown/bare URLs) was dropped before.
+          for item in extract_markdown_media(&text) {
+            if !media.iter().any(|m| m.url == item.url) {
+              media.push(item);
+            }
+          }
           return ProtocolOutcome::Ok(ProtocolReply {
             text,
             media,

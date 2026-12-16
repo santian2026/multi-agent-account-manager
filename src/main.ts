@@ -2735,6 +2735,15 @@ let draggingAccountProviderId: ProviderId | null = null;
 type ErrorLogEntry = { atMs: number; category: string; message: string };
 let errorLogEntries: ErrorLogEntry[] = [];
 let errorLogLoaded = false;
+// Topbar badge: entries newer than the last time the error page was opened.
+let errorLogSeenAtMs = Number(localStorage.getItem("errorLogSeenAtMs") ?? 0) || 0;
+function unseenErrorCount(): number {
+  return errorLogEntries.filter((e) => e.atMs > errorLogSeenAtMs).length;
+}
+function markErrorLogSeen(): void {
+  errorLogSeenAtMs = Date.now();
+  localStorage.setItem("errorLogSeenAtMs", String(errorLogSeenAtMs));
+}
 const lastRecordedError = new Map<string, number>();
 const ERROR_NOTICE_RE = /失败|错误|异常|拒绝|无法|失效|超时|不匹配|未写入|请重新|缺少|无效|过期|failed|error|denied|invalid|expired|timeout|forbidden/i;
 
@@ -3569,7 +3578,8 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="glass-seg-btn icon-pill ${themeMode === "system" ? "active" : ""}" data-appearance-theme="system" title="${tHtml("跟随系统")}" type="button">${ICON_THEME_SYSTEM}</button>
         </div>
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
-        ${updateState.result?.hasUpdate ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
+        <button id="check-update-btn" class="lg-topbar-chip ${updateState.result?.hasUpdate ? "active" : ""}" title="${updateState.result?.hasUpdate ? tHtml("发现新版本") : tHtml("检查更新")}" type="button">${updateState.checking ? tHtml("检查中…") : updateState.result?.hasUpdate ? `${tHtml("更新")} v${escapeHtml(updateState.result.latestVersion)}<span class="topbar-badge-dot" aria-hidden="true"></span>` : tHtml("检查更新")}</button>
+        <button id="topbar-error-log-btn" class="lg-topbar-chip" title="${tHtml("报错记录")}" type="button">${tHtml("报错记录")}${unseenErrorCount() > 0 ? `<span class="topbar-badge">${unseenErrorCount() > 99 ? "99+" : unseenErrorCount()}</span>` : ""}</button>
         ${winControls}
       </div>
     </header>
@@ -18761,6 +18771,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector("#topbar-error-log-btn")?.addEventListener("click", async () => {
+    markErrorLogSeen();
+    await openSettingsModal("errors");
+    void loadErrorLog().then(() => markErrorLogSeen());
+  });
+
   document.querySelector("#update-recheck-btn")?.addEventListener("click", async () => {
     await runCheckForUpdates(false);
   });
@@ -22614,6 +22630,7 @@ async function bootstrap(): Promise<void> {
   void refreshProxyHealth(snapshot.selectedProviderId);
   setTimeout(() => {
     void runCheckForUpdates(true);
+    if (!errorLogLoaded) void loadErrorLog().then(() => rerenderPreservingScroll());
   }, 3000);
   window.setInterval(() => {
     void maybeAutoCheckForUpdates();

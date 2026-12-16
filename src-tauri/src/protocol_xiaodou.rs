@@ -12,6 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const XIAODOU_AID: &str = "1068172";
+/// Web aid: imported login state is a web session; sending chat through
+/// the Android aid/device_platform made the server reject it with
+/// "Ineligible user" (0.8.9 live test). Web completion uses aid 497858
+/// with samantha_web=1; msToken stays empty (forged values trip risk
+/// control) and no a_bogus signature is fabricated.
+const XIAODOU_WEB_AID: &str = "497858";
 const XIAODOU_VERSION_CODE: &str = "16000040";
 const XIAODOU_DEFAULT_BOT_ID: &str = "7234781073513644036";
 const XIAODOU_LOCAL_CONV_ID: &str = "gateway_source_conversation:xiaodou_chat";
@@ -180,6 +186,48 @@ fn json_headers(cookie_header: &str, accept: &str) -> HeaderMap {
 
 fn web_headers(cookie_header: &str) -> HeaderMap {
   common_headers(cookie_header, "application/json", "application/json", CHROME_UA)
+}
+
+fn xiaodou_cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+  cookie_header.split(';').find_map(|pair| {
+    let (k, v) = pair.trim().split_once('=')?;
+    if k.trim() == name && !v.trim().is_empty() {
+      Some(v.trim().to_string())
+    } else {
+      None
+    }
+  })
+}
+
+/// Web chat completion URL matching the imported web login state.
+/// device_id/web_id come from the user's own cookies when present
+/// (s_v_web_id / device_id); omitted otherwise rather than invented.
+fn xiaodou_web_chat_url(cookie_header: &str) -> String {
+  let mut url = format!(
+    "{XIAODOU_WEB_ORIGIN}/chat/completion?aid={XIAODOU_WEB_AID}&samantha_web=1&msToken="
+  );
+  if let Some(device_id) = xiaodou_cookie_value(cookie_header, "device_id") {
+    url.push_str(&format!("&device_id={device_id}"));
+  }
+  if let Some(web_id) = xiaodou_cookie_value(cookie_header, "s_v_web_id")
+    .or_else(|| xiaodou_cookie_value(cookie_header, "web_id"))
+  {
+    url.push_str(&format!("&web_id={web_id}"));
+  }
+  url
+}
+
+fn web_chat_headers(cookie_header: &str) -> HeaderMap {
+  let mut h = common_headers(cookie_header, "application/json", "text/event-stream", CHROME_UA);
+  h.insert(
+    HeaderName::from_static("origin"),
+    HeaderValue::from_static(XIAODOU_WEB_ORIGIN),
+  );
+  h.insert(
+    HeaderName::from_static("referer"),
+    HeaderValue::from_static("https://www.doubao.com/chat/"),
+  );
+  h
 }
 
 fn parse_comma_int(raw: Option<&Value>) -> Option<u64> {
@@ -837,7 +885,7 @@ pub(crate) fn collect_xiaodou_media_from_value(
         .map(ToString::to_string);
 
       // Video URLs (highest priority over fallback poster images if same object, though both can be extracted carefully)
-      for vkey in ["main_url", "video_url", "play_url", "backup_url"] {
+      for vkey in ["main_url", "video_url", "play_url", "backup_url", "videoUrl", "playUrl", "download_url", "downloadUrl"] {
         if let Some(u) = map.get(vkey).and_then(|v| v.as_str()) {
           push_unique_xiaodou_media(out, u, "video", mime.clone(), label.clone());
         }
@@ -871,8 +919,16 @@ pub(crate) fn collect_xiaodou_media_from_value(
         }
       }
 
+      // url_list arrays (Douyin-style image/video objects)
+      if let Some(list) = map.get("url_list").and_then(|v| v.as_array()) {
+        if let Some(u) = list.iter().find_map(|v| v.as_str()) {
+          let kind = classify_media_kind(u, mime.as_deref(), label.as_deref());
+          push_unique_xiaodou_media(out, u, kind, mime.clone(), label.clone());
+        }
+      }
+
       // Generic file / document URLs
-      for fkey in ["download_url", "file_url"] {
+      for fkey in ["file_url", "fileUrl", "publicUrl", "signed_url"] {
         if let Some(u) = map.get(fkey).and_then(|v| v.as_str()) {
           let kind = classify_media_kind(u, mime.as_deref(), label.as_deref());
           push_unique_xiaodou_media(out, u, kind, mime.clone(), label.clone());
@@ -1317,9 +1373,7 @@ pub async fn send_and_stream_reply(
     }
   });
 
-  let chat_url = format!(
-    "{XIAODOU_API_ORIGIN}/chat/completion?aid={XIAODOU_AID}&device_platform=android&version_code={XIAODOU_VERSION_CODE}"
-  );
+  let chat_url = xiaodou_web_chat_url(cookie_header);
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
       return ProtocolOutcome::FallbackWebView(error);
@@ -1327,7 +1381,7 @@ pub async fn send_and_stream_reply(
   }
   let mut resp = match client
     .post(chat_url)
-    .headers(json_headers(cookie_header, "text/event-stream"))
+    .headers(web_chat_headers(cookie_header))
     .json(&body)
     .send()
     .await
@@ -1435,6 +1489,11 @@ pub async fn send_and_stream_reply(
   }
   if let Some(ref err_msg) = acc.error_msg {
     if acc.combined_text().is_empty() {
+      if err_msg.to_ascii_lowercase().contains("ineligible") {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "豆包拒绝了该请求（{err_msg}）：网页登录态与接口不匹配或账号受限，请在 Chrome 豆包网页确认能正常对话后重新导入 Cookie"
+        ));
+      }
       return ProtocolOutcome::FallbackWebView(err_msg.clone());
     }
   }
@@ -2205,6 +2264,25 @@ pub async fn verify_sms_login(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn web_chat_url_uses_web_aid_and_cookie_ids() {
+    let url = xiaodou_web_chat_url("sessionid=x; s_v_web_id=verify_abc; device_id=123");
+    assert!(url.starts_with("https://www.doubao.com/chat/completion?aid=497858"));
+    assert!(url.contains("samantha_web=1"));
+    assert!(url.contains("msToken="));
+    assert!(url.contains("device_id=123"));
+    assert!(url.contains("web_id=verify_abc"));
+    assert!(!url.contains("android"));
+    let mut media = Vec::new();
+    collect_xiaodou_media_from_value(
+      &serde_json::json!({"video": {"url_list": ["https://cdn.example.com/v.mp4"]}}),
+      &mut media,
+      0,
+    );
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0].kind, "video");
+  }
 
   #[test]
   fn extract_session_picks_valid_cookie() {

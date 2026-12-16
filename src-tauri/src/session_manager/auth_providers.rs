@@ -88,10 +88,15 @@ impl SessionManager {
     Ok(header)
   }
 
-  /// 豆包导入 Cookie 兜底落盘：WebView2 临时视图写入后关闭太快时，
-  /// Cookie 可能没落盘，回读为空报「未读到任何 Cookie」（0.8.8 实测）。
-  /// 导入时把 specs 存一份到账号 profile 目录，读取时 WebView 无会话
-  /// 就用这份。app-data 本就是本地明文区，与 WebView Cookie 同级。
+  /// Cookie 兜底落盘（全部 provider）：WebView2 重启/更新后回读为空
+  /// 会把在线账号误判失效（0.8.10 实测除豆包外全掉）。导入时存
+  /// specs，探活确认在线时存 header 快照（带时间戳）；读取优先
+  /// WebView、回读为空/无会话才用兜底。app-data 本就是本地明文区，
+  /// 与 WebView Cookie 同级，绝不能开云同步备份。
+  pub(super) fn cookie_fallback_file_name(provider_id: &ProviderId) -> String {
+    format!("{}-cookies.json", provider_id.as_str())
+  }
+
   pub(super) fn save_cookie_specs_file(
     profile_dir: &Path,
     file_name: &str,
@@ -100,13 +105,41 @@ impl SessionManager {
     if std::fs::create_dir_all(profile_dir).is_err() {
       return;
     }
-    if let Ok(text) = serde_json::to_string(specs) {
-      let _ = std::fs::write(profile_dir.join(file_name), text);
+    let header = specs
+      .iter()
+      .filter(|c| !c.name.trim().is_empty())
+      .map(|c| format!("{}={}", c.name.trim(), c.value))
+      .collect::<Vec<_>>()
+      .join("; ");
+    Self::save_cookie_header_snapshot(profile_dir, file_name, &header);
+  }
+
+  pub(super) fn save_cookie_header_snapshot(profile_dir: &Path, file_name: &str, header: &str) {
+    if header.trim().is_empty() || std::fs::create_dir_all(profile_dir).is_err() {
+      return;
     }
+    let payload = serde_json::json!({
+      "saved_at_ms": now_ms(),
+      "header": header,
+    });
+    let _ = std::fs::write(profile_dir.join(file_name), payload.to_string());
   }
 
   fn load_cookie_header_file(profile_dir: &Path, file_name: &str) -> Option<String> {
     let text = std::fs::read_to_string(profile_dir.join(file_name)).ok()?;
+    // Current format: {"saved_at_ms":..., "header":"..."}; snapshots
+    // older than 30 days are treated as expired, not used to revive.
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+      if let Some(header) = val.get("header").and_then(|v| v.as_str()) {
+        let saved_at = val.get("saved_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        if saved_at > 0 && now_ms().saturating_sub(saved_at) > 30 * 24 * 3600 * 1000 {
+          return None;
+        }
+        let header = header.trim().to_string();
+        return if header.is_empty() { None } else { Some(header) };
+      }
+    }
+    // Legacy format: bare specs array (xiaodou/cue imports before 0.8.11).
     let specs: Vec<platform::ImportedCookieSpec> = serde_json::from_str(&text).ok()?;
     let header = specs
       .into_iter()
@@ -118,6 +151,45 @@ impl SessionManager {
       None
     } else {
       Some(header)
+    }
+  }
+
+  async fn cookie_profile_dir(&self, key: &AccountKey) -> std::path::PathBuf {
+    let locked = self.inner.lock().await;
+    locked.app_data_dir.join("profiles").join(&key.uuid)
+  }
+
+  /// Snapshot after a successful liveness probe only, so a stale header
+  /// never overwrites a fresher login.
+  pub(super) async fn snapshot_cookie_fallback(&self, key: &AccountKey, header: &str) {
+    if header.trim().is_empty() {
+      return;
+    }
+    let profile_dir = self.cookie_profile_dir(key).await;
+    Self::save_cookie_header_snapshot(
+      &profile_dir,
+      &Self::cookie_fallback_file_name(&key.provider_id),
+      header,
+    );
+  }
+
+  pub(super) async fn load_cookie_fallback(&self, key: &AccountKey) -> Option<String> {
+    let profile_dir = self.cookie_profile_dir(key).await;
+    Self::load_cookie_header_file(
+      &profile_dir,
+      &Self::cookie_fallback_file_name(&key.provider_id),
+    )
+  }
+
+  pub(super) async fn delete_cookie_fallback(&self, key: &AccountKey) {
+    let profile_dir = self.cookie_profile_dir(key).await;
+    if let Ok(entries) = std::fs::read_dir(&profile_dir) {
+      for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with("-cookies.json") {
+          let _ = std::fs::remove_file(entry.path());
+        }
+      }
     }
   }
 
@@ -1547,6 +1619,7 @@ impl SessionManager {
 
     match crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await {
       crate::protocol_client::ProtocolOutcome::Ok(identity) => {
+        self.snapshot_cookie_fallback(&key, &cookie_header).await;
         let resolved_id = identity.email.or(identity.name);
         let _ = self
           .apply_detected_metadata(

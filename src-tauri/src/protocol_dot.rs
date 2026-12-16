@@ -1,4 +1,7 @@
-use crate::protocol_client::{build_protocol_http_client, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint};
+use crate::protocol_client::{
+  build_protocol_http_client, extract_markdown_media, ProtocolOutcome, ProtocolReply,
+  SubmissionCheckpoint,
+};
 use crate::storage::QuotaDetail;
 use base64::Engine as _;
 use rand::RngCore;
@@ -1118,8 +1121,8 @@ async fn send_and_receive_via_messaging_room(
     meta.initial_remote_ids = remote_ids;
     DotSendResult {
       reply: ProtocolReply {
+        media: extract_markdown_media(&text),
         text,
-        media: Vec::new(),
         thread_url: Some(canonical_url.clone()),
       },
       followup_meta: Some(meta),
@@ -2834,8 +2837,8 @@ async fn send_and_stream_via_asb(
 
   let ok_result = |text: String, complete| DotSendResult {
     reply: ProtocolReply {
+      media: extract_markdown_media(&text),
       text,
-      media: Vec::new(),
       thread_url: Some(canonical_url.to_string()),
     },
     followup_meta: None,

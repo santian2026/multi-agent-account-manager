@@ -1,7 +1,7 @@
 {
   "name": "multi-agent-account-manager",
   "private": true,
-  "version": "0.8.10",
+  "version": "0.8.11",
   "homepage": "https://diehao.ldjx7.qzz.io",
   "type": "module",
   "scripts": {

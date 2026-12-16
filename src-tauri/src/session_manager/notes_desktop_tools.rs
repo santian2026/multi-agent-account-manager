@@ -2393,6 +2393,7 @@ impl SessionManager {
       self.cancel_dot_watchers_for_account(&uuid);
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
+    self.delete_cookie_fallback(&key).await;
 
     let (was_active, closed_desktop_view, dot_profile_dir) = {
       let mut locked = self.inner.lock().await;

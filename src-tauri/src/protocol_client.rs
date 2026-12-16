@@ -330,7 +330,10 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
             .trim_matches(['<', '>']);
           let allowed_scheme = url.starts_with("https://")
             || url.starts_with("http://")
-            || (is_image_syntax && url.starts_with("data:image/"));
+            || url.starts_with("data:image/")
+            || url.starts_with("data:video/")
+            || url.starts_with("data:audio/")
+            || url.starts_with("data:application/pdf");
           let keep = allowed_scheme
             && (is_image_syntax || looks_like_link_media_url(url, label));
           if keep && seen.insert(url.to_string()) {
@@ -357,6 +360,34 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
       }
     }
     i += 1;
+  }
+  // Bare media URLs (no markdown syntax): several providers reply with a
+  // plain https://.../file.mp4 line; markdown-only extraction dropped it.
+  for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' | '`')) {
+    let url = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '。' | '，' | '；'));
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4000 {
+      continue;
+    }
+    if !looks_like_link_media_url(url, "") {
+      continue;
+    }
+    if seen.insert(url.to_string()) {
+      out.push(GroupMediaAttachment {
+        kind: classify_media_kind(url, None, None).to_string(),
+        url: url.to_string(),
+        mime_type: None,
+        name: url
+          .split(['?', '#'])
+          .next()
+          .and_then(|s| s.rsplit('/').next())
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string),
+        local_path: None,
+        text_preview: None,
+        size_bytes: None,
+        sync_blob_sha256: None,
+      });
+    }
   }
   out
 }
@@ -692,6 +723,16 @@ mod tests {
     assert_eq!(list[2].name.as_deref(), Some("report.txt"));
     assert_eq!(list[3].kind, "document");
     assert_eq!(list[3].name.as_deref(), Some("总结.pdf"));
+  }
+
+  #[test]
+  fn extract_markdown_media_catches_bare_urls_and_data_video() {
+    let text = "视频 https://cdn.example.com/out/clip.mp4?sig=1。图片 https://cdn.example.com/a.png 普通 https://example.com/home 内联 [v](data:video/mp4;base64,AAAA)";
+    let list = extract_markdown_media(text);
+    assert_eq!(list.len(), 3);
+    assert!(list[0].url.starts_with("data:video/"));
+    assert_eq!(list[1].kind, "video");
+    assert_eq!(list[2].kind, "image");
   }
 
   #[test]

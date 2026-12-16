@@ -1288,6 +1288,21 @@ impl MuseNoiseConn {
         cand_paths.push(stripped.to_string());
       }
     }
+    // Bare filename (attachment part carried no path): generated media
+    // usually lives under one of these workspace dirs; try each in turn.
+    if !rel.contains('/') {
+      for dir in [
+        "workspace/your_files",
+        "workspace/user/media_library/video",
+        "workspace/user/media_library/image",
+        "workspace/user/files",
+        "workspace/media",
+        "workspace/outputs",
+        "workspace/output",
+      ] {
+        cand_paths.push(format!("{dir}/{rel}"));
+      }
+    }
     let mut seen_cand_paths = HashSet::new();
     cand_paths.retain(|p| seen_cand_paths.insert(p.clone()));
 
@@ -2807,6 +2822,43 @@ fn collect_muse_bracket_media_tags(text: &str) -> Vec<MuseMediaCandidate> {
   out
 }
 
+/// Bare media filename in reply text (attachment form: the assistant
+/// re-sent an existing file and the text only names it, e.g.
+/// `media-generation-9-16-10-0-<uuid>.mp4`). No path/URL to parse, so
+/// emit a daemon-path candidate with just the filename; fetch tries the
+/// usual workspace dirs. Only generated-looking names qualify, to avoid
+/// grabbing filenames merely mentioned in prose.
+fn collect_muse_bare_filename_media(text: &str) -> Vec<MuseMediaCandidate> {
+  let mut out = Vec::new();
+  let mut seen: HashMap<String, usize> = HashMap::new();
+  for token in text.split(|c: char| {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' | '`' | '(' | ')' | '[' | ']')
+  }) {
+    let name = token.trim_matches(|c| matches!(c, ',' | ';' | '。' | '，' | '；' | '：' | ':'));
+    if name.contains('/') || name.len() < 8 || name.len() > 200 {
+      continue;
+    }
+    let Some(mime) = infer_mime_from_ext(name) else {
+      continue;
+    };
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    let generated_looking = stem.starts_with("media-generation-")
+      || stem.bytes().filter(|b| b.is_ascii_hexdigit() || *b == b'-').count() >= 16;
+    if !generated_looking {
+      continue;
+    }
+    push_daemon_candidate_from_path(
+      &mut out,
+      &mut seen,
+      name,
+      None,
+      Some(mime),
+      Some(name),
+    );
+  }
+  out
+}
+
 fn collect_muse_media_recursive(
   node: &Value,
   depth: usize,
@@ -2839,7 +2891,10 @@ fn collect_muse_media_recursive(
       let name = non_empty_json_str(
         map
           .get("filename")
+          .or_else(|| map.get("fileName"))
           .or_else(|| map.get("file_name"))
+          .or_else(|| map.get("original_name"))
+          .or_else(|| map.get("originalName"))
           .or_else(|| map.get("name"))
           .or_else(|| map.get("title"))
           .or_else(|| map.get("alt"))
@@ -2877,7 +2932,7 @@ fn collect_muse_media_recursive(
           for cand in collect_markdown_relative_daemon_images(txt) {
             push_or_update_muse_candidate(out, seen, cand);
           }
-          for cand in collect_muse_bracket_media_tags(txt) {
+          for cand in collect_muse_bracket_media_tags(txt).into_iter().chain(collect_muse_bare_filename_media(txt)) {
             push_or_update_muse_candidate(out, seen, cand);
           }
         }
@@ -2928,7 +2983,21 @@ fn collect_muse_media_recursive(
         .or_else(|| non_empty_json_str(map.get("uri")))
         .or_else(|| non_empty_json_str(map.get("file_url")))
         .or_else(|| non_empty_json_str(map.get("download_url")))
-        .or_else(|| non_empty_json_str(map.get("media_url")));
+        .or_else(|| non_empty_json_str(map.get("downloadUrl")))
+        .or_else(|| non_empty_json_str(map.get("publicUrl")))
+        .or_else(|| non_empty_json_str(map.get("public_url")))
+        .or_else(|| non_empty_json_str(map.get("signed_url")))
+        .or_else(|| non_empty_json_str(map.get("signedUrl")))
+        .or_else(|| non_empty_json_str(map.get("video_url")))
+        .or_else(|| non_empty_json_str(map.get("audio_url")))
+        .or_else(|| non_empty_json_str(map.get("media_url")))
+        .or_else(|| {
+          map.get("source").and_then(|src| {
+            non_empty_json_str(src.get("url"))
+              .or_else(|| non_empty_json_str(src.get("path")))
+              .or_else(|| non_empty_json_str(src.get("file_path")))
+          })
+        });
 
       let path_field = non_empty_json_str(
         map
@@ -2939,6 +3008,8 @@ fn collect_muse_media_recursive(
           .or_else(|| map.get("relative_path"))
           .or_else(|| map.get("image_path"))
           .or_else(|| map.get("media_path"))
+          .or_else(|| map.get("sandbox_path"))
+          .or_else(|| map.get("daemon_path"))
           .or_else(|| map.get("output_path")),
       )
       .or(variant_path);
@@ -3058,6 +3129,28 @@ fn collect_muse_media_recursive(
               effective_mime.as_deref(),
               name.as_deref(),
               variant_url.clone(),
+            );
+            handled_source = true;
+          }
+        }
+      }
+
+      if !handled_source {
+        // Attachment part with only a filename (no path/url): emit a
+        // bare-filename daemon candidate; fetch tries workspace dirs.
+        if let Some(fname) = name.as_deref().filter(|n| !n.contains('/')) {
+          let media_typed = matches!(
+            ptype.as_str(),
+            "image" | "video" | "audio" | "file" | "file_ref" | "attachment" | "artifact" | "media"
+          );
+          if media_typed && infer_mime_from_ext(fname).is_some() {
+            push_daemon_candidate_from_path(
+              out,
+              seen,
+              fname,
+              Some(&ptype),
+              effective_mime.as_deref(),
+              Some(fname),
             );
             handled_source = true;
           }
@@ -3532,7 +3625,7 @@ fn extract_current_turn_history_media_candidates(
           for cand in collect_markdown_relative_daemon_images(dt) {
             push_or_update_muse_candidate(&mut out, &mut seen, cand);
           }
-          for cand in collect_muse_bracket_media_tags(dt) {
+          for cand in collect_muse_bracket_media_tags(dt).into_iter().chain(collect_muse_bare_filename_media(dt)) {
             push_or_update_muse_candidate(&mut out, &mut seen, cand);
           }
         }
@@ -3550,6 +3643,7 @@ async fn finalize_muse_reply_media(
 ) {
   let mut text_cands = collect_markdown_relative_daemon_images(&state.reply_text);
   text_cands.extend(collect_muse_bracket_media_tags(&state.reply_text));
+  text_cands.extend(collect_muse_bare_filename_media(&state.reply_text));
   if !text_cands.is_empty() {
     resolve_muse_media_candidates(conn, proxy_url, cookie_header, text_cands, state).await;
   }
@@ -4012,6 +4106,7 @@ async fn process_muse_event_line(
         if let Some(dt) = dt_val.and_then(|v| v.as_str()) {
           media_candidates.extend(collect_markdown_relative_daemon_images(dt));
           media_candidates.extend(collect_muse_bracket_media_tags(dt));
+          media_candidates.extend(collect_muse_bare_filename_media(dt));
         }
       }
 
@@ -4020,6 +4115,7 @@ async fn process_muse_event_line(
         if let Some(dt) = transcript_val.get("displayText").and_then(|v| v.as_str()) {
           media_candidates.extend(collect_markdown_relative_daemon_images(dt));
           media_candidates.extend(collect_muse_bracket_media_tags(dt));
+          media_candidates.extend(collect_muse_bare_filename_media(dt));
         }
       }
       let msgs_slice_owned = transcript_opt
@@ -4207,6 +4303,7 @@ async fn process_muse_event_line(
         if let Some(dt) = dt_val.and_then(|v| v.as_str()) {
           media_cands.extend(collect_markdown_relative_daemon_images(dt));
           media_cands.extend(collect_muse_bracket_media_tags(dt));
+            media_cands.extend(collect_muse_bare_filename_media(dt));
         }
       }
       if !media_cands.is_empty() {
@@ -4285,6 +4382,7 @@ async fn process_muse_event_line(
           if let Some(dt) = dt_val.and_then(|v| v.as_str()) {
             extra_cands.extend(collect_markdown_relative_daemon_images(dt));
             extra_cands.extend(collect_muse_bracket_media_tags(dt));
+            extra_cands.extend(collect_muse_bare_filename_media(dt));
           }
         }
         if !extra_cands.is_empty() {
@@ -5285,6 +5383,29 @@ where
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn bare_filename_and_filename_only_attachment_become_candidates() {
+    let text = "原文件 media-generation-9-16-10-0-bd49acb3-ef3b-4ac6-afe6-954c620dfa1d.mp4 已找到，普通提及 readme.mp4 不算";
+    let cands = collect_muse_bare_filename_media(text);
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].kind, "video");
+    let part = serde_json::json!({
+      "type": "file",
+      "filename": "media-generation-9-16-10-0-bd49acb3-ef3b-4ac6-afe6-954c620dfa1d.mp4",
+      "size_bytes": 6713964
+    });
+    let cands = collect_muse_media_candidates(&part);
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].kind, "video");
+    let part2 = serde_json::json!({
+      "type": "attachment",
+      "fileName": "clip.mp4",
+      "downloadUrl": "https://cdn.example.com/clip.mp4"
+    });
+    let cands = collect_muse_media_candidates(&part2);
+    assert_eq!(cands.len(), 1);
+  }
 
   #[test]
   fn pb_codec_roundtrip_and_noise_pattern_valid() {

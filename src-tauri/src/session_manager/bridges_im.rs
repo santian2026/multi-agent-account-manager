@@ -226,35 +226,57 @@ fn collect_task_round_messages<'a>(
 /// reusing it as the final result.
 #[cfg(desktop)]
 fn format_round_result(
-  finished_replies: Vec<(String, Option<String>, String)>,
+  finished_replies: Vec<(
+    String,
+    Option<String>,
+    String,
+    Vec<crate::storage::GroupMediaAttachment>,
+  )>,
   reply_mode: crate::storage::ImChannelReplyMode,
 ) -> Option<String> {
   if finished_replies.is_empty() {
     return None;
   }
-  if reply_mode == crate::storage::ImChannelReplyMode::Summary {
-    if let Some((speaker, stage, text)) = finished_replies.last() {
-      if stage
-        .as_deref()
-        .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
+  // Group dispatch media: aggregate every member reply's media into one
+  // DISPATCH-MEDIA block. Summary mode previously returned only the
+  // summary text, so worker-generated files survived only as bare links
+  // the commander happened to copy.
+  let all_media: Vec<crate::storage::GroupMediaAttachment> = finished_replies
+    .iter()
+    .flat_map(|(_, _, _, media)| media.iter().cloned())
+    .collect();
+  let body = if reply_mode == crate::storage::ImChannelReplyMode::Summary {
+    match finished_replies.last() {
+      Some((speaker, stage, text, _))
+        if stage
+          .as_deref()
+          .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿") =>
       {
-        return Some(format!("[{speaker} · 汇总]\n{text}"));
+        format!("[{speaker} · 汇总]\n{text}")
       }
+      _ if finished_replies.len() == 1 => finished_replies[0].2.clone(),
+      _ => finished_replies
+        .iter()
+        .map(|(speaker, stage, text, _)| match stage {
+          Some(s) if !s.trim().is_empty() => format!("【{speaker} · {s}】\n{text}"),
+          _ => format!("【{speaker}】\n{text}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n"),
     }
-  }
-  if finished_replies.len() == 1 {
-    return Some(finished_replies.into_iter().next().unwrap().2);
-  }
-  Some(
+  } else if finished_replies.len() == 1 {
+    finished_replies[0].2.clone()
+  } else {
     finished_replies
-      .into_iter()
-      .map(|(speaker, stage, text)| match stage {
+      .iter()
+      .map(|(speaker, stage, text, _)| match stage {
         Some(s) if !s.trim().is_empty() => format!("【{speaker} · {s}】\n{text}"),
         _ => format!("【{speaker}】\n{text}"),
       })
       .collect::<Vec<_>>()
-      .join("\n\n---\n\n"),
-  )
+      .join("\n\n---\n\n")
+  };
+  Some(append_dispatch_media_block(body, &all_media))
 }
 
 /// Single exit for partial-result labelling: every timeout/cancel return
@@ -518,6 +540,10 @@ impl SessionManager {
       } => out,
     };
 
+    if matches!(outcome, crate::protocol_client::ProtocolOutcome::Ok(_)) {
+      // Confirmed-online snapshot for OAuth/popup logins with no import.
+      self.snapshot_cookie_fallback(&key, &cookie_header).await;
+    }
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(if fresh_session {
         // Dispatch path: carry generated media URLs back with the text.
@@ -1014,7 +1040,20 @@ impl SessionManager {
     &self,
     group_id: &str,
     user_msg_id: &str,
-  ) -> Result<(bool, bool, Vec<(String, Option<String>, String)>, Option<String>), String> {
+  ) -> Result<
+    (
+      bool,
+      bool,
+      Vec<(
+        String,
+        Option<String>,
+        String,
+        Vec<crate::storage::GroupMediaAttachment>,
+      )>,
+      Option<String>,
+    ),
+    String,
+  > {
     let locked = self.inner.lock().await;
     let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
       return Err("目标群聊已被删除".to_string());
@@ -1043,14 +1082,20 @@ impl SessionManager {
         && !round_msgs.iter().any(|other| other.hop_depth > m.hop_depth)
     });
     let active = active || pending_dispatch;
-    let done_list: Vec<(String, Option<String>, String)> = round_msgs
+    let done_list: Vec<(
+      String,
+      Option<String>,
+      String,
+      Vec<crate::storage::GroupMediaAttachment>,
+    )> = round_msgs
       .iter()
-      .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
+      .filter(|m| m.status == GroupReplyStatus::Done && (!m.content.trim().is_empty() || !m.media.is_empty()))
       .map(|m| {
         (
           m.sender_name.clone(),
           m.stage_label.clone(),
           m.content.trim().to_string(),
+          m.media.clone(),
         )
       })
       .collect();

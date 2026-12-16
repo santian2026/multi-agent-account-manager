@@ -866,32 +866,45 @@ fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
 fn extract_event_attachments(
   ev: &serde_json::Map<String, Value>,
 ) -> Vec<(String, Option<String>, Option<String>)> {
+  fn str_field<'a>(att: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+      att.get(*k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    })
+  }
   let mut out = Vec::new();
-  let Some(atts) = ev.get("attachments").and_then(|v| v.as_array()) else {
-    return out;
-  };
-  for att in atts {
-    let url = att
-      .get("publicUrl")
-      .or_else(|| att.get("url"))
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-    if let Some(u) = url {
-      let name = att
-        .get("filename")
-        .or_else(|| att.get("fileName"))
-        .or_else(|| att.get("name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
+  // Attachments may sit under several container keys, not only
+  // `attachments` (files/artifacts/media variants seen in agent events).
+  for container_key in ["attachments", "files", "artifacts", "media", "outputs"] {
+    let Some(atts) = ev.get(container_key).and_then(|v| v.as_array()) else {
+      continue;
+    };
+    for att in atts {
+      let raw_url = str_field(
+        att,
+        &[
+          "publicUrl", "public_url", "downloadUrl", "download_url", "signedUrl",
+          "signed_url", "fileUrl", "file_url", "videoUrl", "video_url", "url", "href",
+        ],
+      )
+      .or_else(|| att.get("file").and_then(|f| str_field(f, &["url", "downloadUrl", "publicUrl"])));
+      let Some(raw_url) = raw_url else { continue };
+      let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.to_string()
+      } else if raw_url.starts_with('/') {
+        format!("https://cue.im{raw_url}")
+      } else {
+        continue;
+      };
+      let name = str_field(att, &["filename", "fileName", "file_name", "name", "title"])
         .map(ToString::to_string);
-      let mime = att
-        .get("mimeType")
-        .or_else(|| att.get("contentType"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
+      let mime = str_field(att, &["mimeType", "mime_type", "contentType", "content_type"])
         .map(ToString::to_string);
-      out.push((u.to_string(), mime, name));
+      if !out.iter().any(|(u, _, _)| u == &url) {
+        out.push((url, mime, name));
+      }
     }
   }
   out
@@ -1969,6 +1982,19 @@ pub async fn run_cue_session_listener(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn extract_event_attachments_field_variants() {
+    let ev = serde_json::json!({
+      "files": [{ "downloadUrl": "https://cdn.example.com/a.mp4", "fileName": "a.mp4", "mime_type": "video/mp4" }],
+      "artifacts": [{ "url": "/files/b.pdf", "name": "b.pdf" }],
+      "attachments": [{ "publicUrl": "https://cdn.example.com/a.mp4" }]
+    });
+    let out = extract_event_attachments(ev.as_object().unwrap());
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].1.as_deref(), Some("video/mp4"));
+    assert_eq!(out[1].0, "https://cue.im/files/b.pdf");
+  }
 
   #[test]
   fn extracts_session_id_cookie_and_uid_from_url() {
