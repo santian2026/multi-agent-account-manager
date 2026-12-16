@@ -487,6 +487,11 @@ fn append_dispatch_log(
     epoch,
     clean
   );
+  crate::error_log::append(
+    dir,
+    "派活",
+    &format!("任务 {task_id} 状态 {status}：{clean}"),
+  );
   let _ = std::fs::create_dir_all(dir);
   use std::io::Write;
   if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -719,6 +724,11 @@ async fn report_result(
   // Idempotent on the Worker side; epoch fences late results after
   // redrive/reclaim. Persist to the outbox BEFORE sending so a crash
   // between execution and a settled report is recoverable at next boot.
+  if status == "error" {
+    if let (Some(dir), Some(err)) = (app_data_dir, error.as_deref()) {
+      crate::error_log::append(dir, "派活", &format!("任务 {task_id} 执行失败：{err}"));
+    }
+  }
   let entry = OutboxEntry {
     task_id: task_id.to_string(),
     epoch,

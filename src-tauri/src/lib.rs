@@ -6,6 +6,7 @@ mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
 mod dispatch_bridge;
+mod error_log;
 #[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]
@@ -1049,6 +1050,28 @@ async fn resolve_uuid_conflict(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   mgr.resolve_uuid_conflict(&keep_provider_id, &uuid).await
+}
+
+#[tauri::command]
+fn get_error_log(app: AppHandle) -> Vec<error_log::ErrorLogEntry> {
+  match app.path().app_data_dir() {
+    Ok(dir) => error_log::read(&dir, 300),
+    Err(_) => Vec::new(),
+  }
+}
+
+#[tauri::command]
+fn record_error_log(app: AppHandle, category: String, message: String) {
+  if let Ok(dir) = app.path().app_data_dir() {
+    error_log::append(&dir, &category, &message);
+  }
+}
+
+#[tauri::command]
+fn clear_error_log(app: AppHandle) {
+  if let Ok(dir) = app.path().app_data_dir() {
+    error_log::clear(&dir);
+  }
 }
 
 #[tauri::command]
@@ -3831,6 +3854,9 @@ pub fn run() {
       open_official_site,
       resolve_uuid_conflict,
       dismiss_notice,
+      get_error_log,
+      record_error_log,
+      clear_error_log,
       trigger_quota_sync,
       update_app_settings,
       test_reply_notification,

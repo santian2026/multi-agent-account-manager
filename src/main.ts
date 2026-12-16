@@ -222,7 +222,7 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
 
-type SettingsTab = "general" | "appearance" | "automation" | "notifications" | "integrations" | "network";
+type SettingsTab = "general" | "appearance" | "automation" | "notifications" | "integrations" | "network" | "errors";
 
 type ModalMode =
   | { kind: "none" }
@@ -2730,6 +2730,57 @@ let desktopControlProgress: DesktopControlProgressPayload | null = null;
 let draggingAccountUuid: string | null = null;
 let draggingAccountProviderId: ProviderId | null = null;
 
+
+// ---- 报错记录（设置 → 报错记录，用户可直接查看/一键复制）----
+type ErrorLogEntry = { atMs: number; category: string; message: string };
+let errorLogEntries: ErrorLogEntry[] = [];
+let errorLogLoaded = false;
+const lastRecordedError = new Map<string, number>();
+const ERROR_NOTICE_RE = /失败|错误|异常|拒绝|无法|失效|超时|不匹配|未写入|请重新|缺少|无效|过期|failed|error|denied|invalid|expired|timeout|forbidden/i;
+
+function categorizeError(text: string): string {
+  if (/cookie|导入/i.test(text)) return "导入";
+  if (/派活|dispatch/i.test(text)) return "派活";
+  if (/更新|update|下载.*安装|安装包/i.test(text)) return "更新";
+  if (/登录|授权|oauth|token|session|账号/i.test(text)) return "登录";
+  return "其他";
+}
+
+function recordError(category: string, message: string): void {
+  const msg = message.trim().slice(0, 1000);
+  if (!msg) return;
+  const key = `${category}|${msg}`;
+  const now = Date.now();
+  if (now - (lastRecordedError.get(key) ?? 0) < 10000) return;
+  lastRecordedError.set(key, now);
+  errorLogEntries = [{ atMs: now, category, message: msg }, ...errorLogEntries].slice(0, 300);
+  void invoke("record_error_log", { category, message: msg }).catch(() => {});
+}
+
+async function loadErrorLog(): Promise<void> {
+  try {
+    errorLogEntries = await invoke<ErrorLogEntry[]>("get_error_log");
+    errorLogLoaded = true;
+    if (modal.kind === "settings" && modal.tab === "errors") rerenderPreservingScroll();
+  } catch {
+    errorLogLoaded = true;
+  }
+}
+
+function formatErrorLogText(): string {
+  return errorLogEntries
+    .map((e) => `${new Date(e.atMs).toLocaleString()} [${e.category}] ${e.message}`)
+    .join("\n");
+}
+
+
+window.addEventListener("error", (ev) => {
+  if (ev.message) recordError("其他", ev.message);
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  recordError("其他", String(ev.reason ?? "未处理的异步错误"));
+});
+
 function clearDesktopNoticeTimer(): void {
   if (desktopNoticeTimer !== undefined) {
     window.clearTimeout(desktopNoticeTimer);
@@ -2779,6 +2830,7 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
     lastDesktopNoticeText = cur;
     desktopNoticeHovering = false;
     scheduleDesktopNoticeDismiss(cur);
+    if (ERROR_NOTICE_RE.test(cur)) recordError(categorizeError(cur), cur);
   }
 }
 
@@ -5836,6 +5888,8 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     updateState.lastFailedAt = Date.now();
     if (!silent) {
       updateState.error = String(err);
+    recordError("更新", updateState.error);
+      recordError("更新", updateState.error);
     }
   } finally {
     updateState.checking = false;
@@ -5889,6 +5943,7 @@ async function runDownloadAndInstall(): Promise<void> {
     updateState.outcomeMessage = outcome.message;
   } catch (err) {
     updateState.error = String(err);
+    recordError("更新", updateState.error);
   } finally {
     updateState.installing = false;
     rerenderPreservingScroll();
@@ -6831,6 +6886,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "notifications", label: t("消息提醒") },
       ...(!isMobile ? [{ id: "integrations" as const, label: t("扩展与通道") }] : []),
       ...(supportsProxy || !isMobile ? [{ id: "network" as const, label: t("网络与诊断") }] : []),
+      { id: "errors", label: t("报错记录") },
     ];
     const requestedTab = modal.tab;
     const activeTab: SettingsTab = settingsTabs.some((tb) => tb.id === requestedTab)
@@ -7216,6 +7272,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("本页外观与毛玻璃选项即时生效并自动保存在本地；其余分页设置请点击右下角「保存」。")}</div>
     `;
 
+    const errorsTabHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("报错记录（登录 / 导入 / 派活 / 更新）")}</span>
+          <span>
+            <button id="error-log-copy-btn" class="btn mini-test-btn" type="button" ${errorLogEntries.length ? "" : "disabled"}>${tHtml("一键复制全部")}</button>
+            <button id="error-log-clear-btn" class="btn mini-test-btn" type="button" ${errorLogEntries.length ? "" : "disabled"}>${tHtml("清空")}</button>
+          </span>
+        </div>
+        <div class="modal-hint">${tHtml("报错发生时自动记录时间与原因，保存在本机。复制后可直接发给助手排查。")}</div>
+        ${errorLogEntries.length ? `
+        <div style="max-height:46vh;overflow:auto;display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+          ${errorLogEntries.map((e) => `
+          <div style="border:1px solid var(--border, #ddd);border-radius:8px;padding:8px 10px;">
+            <div style="font-size:12px;opacity:.75;">${escapeHtml(new Date(e.atMs).toLocaleString())} · ${escapeHtml(e.category)}</div>
+            <div style="margin-top:4px;word-break:break-word;">${escapeHtml(e.message)}</div>
+          </div>`).join("")}
+        </div>` : `<div class="modal-hint" style="margin-top:8px;">${tHtml(errorLogLoaded ? "暂无报错记录" : "加载中…")}</div>`}
+      </div>
+    `;
+
     const tabBodyHtml =
       activeTab === "appearance"
         ? appearanceTabHtml
@@ -7227,6 +7304,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ? integrationsTabHtml
         : activeTab === "network" && (supportsProxy || !isMobile)
         ? networkTabHtml
+        : activeTab === "errors"
+        ? errorsTabHtml
         : generalTabHtml;
 
     const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
@@ -16061,10 +16140,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!nextTab || modal.tab === nextTab) return;
       modal.tab = nextTab;
       modalInnerScrollTops[".settings-tab-body"] = 0;
+      if (nextTab === "errors") void loadErrorLog();
       render();
       const bodyEl = document.querySelector<HTMLElement>(".settings-tab-body");
       if (bodyEl) bodyEl.scrollTop = 0;
     });
+  });
+
+  document.querySelector("#error-log-copy-btn")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(formatErrorLogText());
+      showInlineNotice(t("报错记录已复制"));
+    } catch (err) {
+      showInlineNotice(String(err));
+    }
+  });
+  document.querySelector("#error-log-clear-btn")?.addEventListener("click", async () => {
+    errorLogEntries = [];
+    rerenderPreservingScroll();
+    await invoke("clear_error_log").catch(() => {});
   });
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
@@ -18682,6 +18776,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await invoke("open_external_url", { url: pageUrl });
     } catch (err) {
       updateState.error = String(err);
+    recordError("更新", updateState.error);
+      recordError("更新", updateState.error);
       rerenderPreservingScroll();
     }
   });
@@ -22215,6 +22311,7 @@ async function bootstrap(): Promise<void> {
     updateState.progress = evt;
     if (evt.stage === "error") {
       updateState.error = evt.message;
+      recordError("更新", evt.message);
     }
     if (modal.kind !== "update") {
       return;
