@@ -51,6 +51,57 @@ pub(super) fn dispatch_group_guarded(group_id: &str) -> bool {
   }
 }
 
+/// Append generated media to a dispatch result as a structured block the
+/// assistant-side helper can extract and download. Protocol replies carry
+/// media separately from text; without this the dispatch result dropped
+/// every generated video/file. Only http(s) URLs travel: the Worker caps
+/// results at 100k chars, so inline data: media (Muse daemon files are
+/// fetched as base64, up to 25MB) is reported by kind/name/size with
+/// `inline:true` and no URL instead of blowing the cap.
+fn append_dispatch_media_block(
+  text: String,
+  media: &[crate::storage::GroupMediaAttachment],
+) -> String {
+  if media.is_empty() {
+    return text;
+  }
+  let mut lines: Vec<String> = Vec::new();
+  let mut seen: Vec<String> = Vec::new();
+  for item in media.iter().take(12) {
+    let url = item.url.trim();
+    let is_http = (url.starts_with("https://") || url.starts_with("http://"))
+      && url.len() <= 4000
+      && !url.contains(char::is_whitespace);
+    if is_http {
+      if seen.iter().any(|u| u == url) {
+        continue;
+      }
+      seen.push(url.to_string());
+    }
+    let size = item.size_bytes.or_else(|| {
+      url.strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map(|(_, b64)| (b64.len() as u64 / 4) * 3)
+    });
+    let entry = serde_json::json!({
+      "kind": item.kind,
+      "url": if is_http { Some(url) } else { None },
+      "inline": !is_http,
+      "mime": item.mime_type,
+      "name": item.name,
+      "size_bytes": size,
+    });
+    lines.push(entry.to_string());
+  }
+  if lines.is_empty() {
+    return text;
+  }
+  format!(
+    "{text}\n\n<<<DISPATCH-MEDIA>>>\n{}\n<<<END-DISPATCH-MEDIA>>>",
+    lines.join("\n")
+  )
+}
+
 struct DispatchGroupGuard {
   group_id: String,
   token: u64,
@@ -468,7 +519,12 @@ impl SessionManager {
     };
 
     match outcome {
-      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
+      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(if fresh_session {
+        // Dispatch path: carry generated media URLs back with the text.
+        append_dispatch_media_block(reply.text, &reply.media)
+      } else {
+        reply.text
+      }),
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
         self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
         Err(msg)
