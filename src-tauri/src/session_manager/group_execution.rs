@@ -404,6 +404,7 @@ impl SessionManager {
           &user_uploads,
           Some(prog_tx.clone()),
           Some(&checkpoint),
+          false,
         )
         .await
     };

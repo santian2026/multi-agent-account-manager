@@ -1841,6 +1841,7 @@ async fn run_chat_task(
       &atts,
       Some(prog_tx),
       turn_cancel_rx,
+      false,
     );
     tokio::pin!(ai_fut);
     tokio::select! {
@@ -1897,6 +1898,7 @@ async fn run_chat_task(
             &[],
             Some(f_tx),
             t2_cancel_rx,
+            false,
           );
           tokio::pin!(f_fut);
           tokio::select! {
@@ -2177,6 +2179,7 @@ async fn run_universal_react_loop(
         &atts,
         Some(prog_tx),
         turn_cancel_rx,
+        false,
       );
       tokio::pin!(ai_fut);
 

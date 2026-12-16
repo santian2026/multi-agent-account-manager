@@ -3558,8 +3558,12 @@ async fn finalize_muse_reply_media(
       state.media.push(item);
     }
   }
+  let history_path = match state.session_id.as_deref() {
+    Some(sid) if !sid.is_empty() => format!("/chat/history?limit=15&session_id={sid}"),
+    _ => "/chat/history?limit=15".to_string(),
+  };
   match conn
-    .unary_json(SERVICE_DAEMON, "GET", "/chat/history?limit=15", &[], Duration::from_secs(8))
+    .unary_json(SERVICE_DAEMON, "GET", &history_path, &[], Duration::from_secs(8))
     .await
   {
     Ok((st, val)) if (200..300).contains(&st) => {
@@ -3594,6 +3598,7 @@ struct MuseStreamState {
   media: Vec<GroupMediaAttachment>,
   seen_media_keys: HashSet<String>,
   sent_node_id: String,
+  session_id: Option<String>,
   seen_message_ids: HashSet<String>,
   root_agent_id: Option<String>,
   active_subagent_count: u64,
@@ -4429,6 +4434,7 @@ async fn stream_muse_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   sent_node_id: String,
+  session_id: Option<String>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   mut ignored_approval_ids: HashSet<String>,
   chat_stream_id: Option<u64>,
@@ -4444,6 +4450,7 @@ async fn stream_muse_reply(
     media: Vec::new(),
     seen_media_keys: HashSet::new(),
     sent_node_id,
+    session_id,
     seen_message_ids: HashSet::new(),
     root_agent_id: None,
     active_subagent_count: 0,
@@ -4905,6 +4912,73 @@ pub async fn send_and_stream_reply_with_auto_approve(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_inner(
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    checkpoint,
+    false,
+  )
+  .await
+}
+
+/// Dispatch turn in a brand-new side chat (never the main chat, whose
+/// persona/language may be locked). The side chat is renamed for
+/// identification and archived after a successful reply so dispatch
+/// sessions do not pile up in the chat list. If creating the side chat
+/// fails this returns an error instead of silently using the main chat.
+pub async fn send_and_stream_reply_fresh_session(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_inner(
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    checkpoint,
+    true,
+  )
+  .await
+}
+
+fn extract_muse_session_id(val: &Value) -> Option<String> {
+  for cand in [
+    val.get("session_id"),
+    val.get("id"),
+    val.get("result").and_then(|r| r.get("session_id")),
+    val.get("result").and_then(|r| r.get("id")),
+    val.get("session").and_then(|r| r.get("session_id")),
+    val.get("session").and_then(|r| r.get("id")),
+  ] {
+    if let Some(sid) = cand.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+      return Some(sid.to_string());
+    }
+  }
+  None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_and_stream_reply_inner(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  fresh_session: bool,
+) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
@@ -4920,7 +4994,74 @@ pub async fn send_and_stream_reply_with_auto_approve(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
-  let sub_body = serde_json::json!({ "delta_stream": true }).to_string();
+  // Fresh-session (dispatch) turns run in a new side chat. Creating it
+  // must succeed before anything is sent: on failure we stop here rather
+  // than fall back to the main chat.
+  let session_id: Option<String> = if fresh_session {
+    let start_body = serde_json::json!({
+      "method": "/api/session/start",
+      "params": { "origin": "fresh", "lifecycle": "persistent" }
+    })
+    .to_string();
+    match conn
+      .unary_json(
+        SERVICE_DAEMON,
+        "POST",
+        "/session/start",
+        start_body.as_bytes(),
+        Duration::from_secs(15),
+      )
+      .await
+    {
+      Ok((st, val)) if (200..300).contains(&st) => match extract_muse_session_id(&val) {
+        Some(sid) => {
+          eprintln!("[muse-dispatch] fresh side chat created session={}", &sid[..sid.len().min(8)]);
+          // Best-effort rename so the user can tell dispatch chats apart;
+          // a failed rename must not block the turn.
+          let rename_body = serde_json::json!({
+            "session_id": sid,
+            "title": "三天派活"
+          })
+          .to_string();
+          if let Err(e) = conn
+            .unary_json(
+              SERVICE_DAEMON,
+              "POST",
+              "/session/rename",
+              rename_body.as_bytes(),
+              Duration::from_secs(8),
+            )
+            .await
+          {
+            eprintln!("[muse-dispatch] rename side chat failed (continuing): {e}");
+          }
+          Some(sid)
+        }
+        None => {
+          return ProtocolOutcome::FallbackWebView(
+            "新建 Muse 旁聊失败（未返回 session_id），未派到主会话".to_string(),
+          );
+        }
+      },
+      Ok((st, _)) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "新建 Muse 旁聊失败（HTTP {st}），未派到主会话"
+        ));
+      }
+      Err(e) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "新建 Muse 旁聊失败（{e}），未派到主会话"
+        ));
+      }
+    }
+  } else {
+    None
+  };
+
+  let sub_body = match session_id.as_deref() {
+    Some(sid) => serde_json::json!({ "delta_stream": true, "session_id": sid }).to_string(),
+    None => serde_json::json!({ "delta_stream": true }).to_string(),
+  };
   if let Err(e) = conn
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
@@ -4946,12 +5087,15 @@ pub async fn send_and_stream_reply_with_auto_approve(
   }
 
   let node_id = Uuid::new_v4().hyphenated().to_string();
-  let chat_body = serde_json::json!({
+  let mut chat_body_val = serde_json::json!({
     "items": items,
     "node_id": node_id,
     "capabilities": ["delta_stream"]
-  })
-  .to_string();
+  });
+  if let Some(sid) = session_id.as_deref() {
+    chat_body_val["session_id"] = serde_json::Value::String(sid.to_string());
+  }
+  let chat_body = chat_body_val.to_string();
   let stream_sid = conn.alloc_stream_id();
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
@@ -4965,17 +5109,46 @@ pub async fn send_and_stream_reply_with_auto_approve(
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
   }
 
-  stream_muse_reply(
+  let outcome = stream_muse_reply(
     &mut conn,
     proxy_url,
     cookie_header,
     node_id,
+    session_id.clone(),
     progress_tx,
     HashSet::new(),
     Some(stream_sid),
     auto_approve,
   )
-  .await
+  .await;
+
+  // Archive the dispatch side chat after a successful reply so per-task
+  // sessions do not accumulate in the chat list. NeedsApproval / errors
+  // stay visible for the user to act on. Best-effort only.
+  if let (Some(sid), ProtocolOutcome::Ok(_)) = (session_id.as_deref(), &outcome) {
+    let archive_body = serde_json::json!({
+      "method": "/api/session/archive",
+      "session_id": sid
+    })
+    .to_string();
+    match conn
+      .unary_json(
+        SERVICE_DAEMON,
+        "POST",
+        "/session/archive",
+        archive_body.as_bytes(),
+        Duration::from_secs(8),
+      )
+      .await
+    {
+      Ok((st, _)) if (200..300).contains(&st) => {
+        eprintln!("[muse-dispatch] side chat archived session={}", &sid[..sid.len().min(8)]);
+      }
+      Ok((st, _)) => eprintln!("[muse-dispatch] archive side chat HTTP {st} (ignored)"),
+      Err(e) => eprintln!("[muse-dispatch] archive side chat failed (ignored): {e}"),
+    }
+  }
+  outcome
 }
 
 pub async fn resolve_approval_and_resume(
@@ -5050,6 +5223,7 @@ pub async fn resolve_approval_and_resume(
     proxy_url,
     cookie_header,
     String::new(),
+    None,
     progress_tx,
     ignored_ids,
     None,
@@ -5130,6 +5304,23 @@ mod tests {
     assert_eq!(resolve_noise_ws_url("vm-123.internal").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("10.0.0.5:8080").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("").as_str(), DEFAULT_MUSE_NOISE_WS);
+  }
+
+  #[test]
+  fn extract_muse_session_id_shapes() {
+    assert_eq!(
+      extract_muse_session_id(&serde_json::json!({ "session_id": "abc" })).as_deref(),
+      Some("abc")
+    );
+    assert_eq!(
+      extract_muse_session_id(&serde_json::json!({ "result": { "id": "xyz" } })).as_deref(),
+      Some("xyz")
+    );
+    assert_eq!(extract_muse_session_id(&serde_json::json!({ "ok": true })), None);
+    assert_eq!(
+      extract_muse_session_id(&serde_json::json!({ "session_id": "  " })),
+      None
+    );
   }
 
   #[test]

@@ -1460,6 +1460,7 @@ async fn handle_inbound_message(
           &[],
           None,
           cancel_rx,
+          false,
         )
         .await
     }

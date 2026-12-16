@@ -1087,7 +1087,7 @@ async fn execute_task(
         ));
       }
       mgr_exec
-        .execute_bridge_ai_turn(&app_exec, &provider_id, uuid, &prompt, &[], None, cancel_rx)
+        .execute_bridge_ai_turn(&app_exec, &provider_id, uuid, &prompt, &[], None, cancel_rx, true)
         .await
     }
   });

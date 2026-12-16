@@ -273,6 +273,7 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    fresh_session: bool,
   ) -> Result<String, String> {
     let uuid = if provider_id.is_external() {
       let trimmed = raw_uuid.trim();
@@ -414,6 +415,7 @@ impl SessionManager {
               attachments,
               progress_tx.clone(),
               None,
+              fresh_session,
             )
             .await
         } else if key.provider_id.is_xiaodou() {

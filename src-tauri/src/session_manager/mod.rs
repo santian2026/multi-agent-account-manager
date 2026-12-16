@@ -1126,6 +1126,7 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+    fresh_session: bool,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
     {
@@ -1141,16 +1142,29 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
-      proxy_url,
-      cookie_header,
-      prompt,
-      attachments,
-      progress_tx,
-      Some(&muse_auto),
-      checkpoint,
-    )
-    .await;
+    let res = if fresh_session {
+      crate::protocol_muse::send_and_stream_reply_fresh_session(
+        proxy_url,
+        cookie_header,
+        prompt,
+        attachments,
+        progress_tx,
+        Some(&muse_auto),
+        checkpoint,
+      )
+      .await
+    } else {
+      crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+        proxy_url,
+        cookie_header,
+        prompt,
+        attachments,
+        progress_tx,
+        Some(&muse_auto),
+        checkpoint,
+      )
+      .await
+    };
     let mut locked = self.inner.lock().await;
     if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
       *cnt = cnt.saturating_sub(1);
