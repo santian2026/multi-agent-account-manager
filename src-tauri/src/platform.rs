@@ -3141,7 +3141,8 @@ pub async fn write_windows_cookie_specs(
         let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
         (
           (cookie.name.clone(), cookie.domain.to_ascii_lowercase(), path.to_string()),
-          cookie,
+          // owned 值：闭包返回借用值的 HashMap 生命周期无法推断（Windows 编译 error）。
+          cookie.clone(),
         )
       })
       .collect::<std::collections::HashMap<_, _>>()
