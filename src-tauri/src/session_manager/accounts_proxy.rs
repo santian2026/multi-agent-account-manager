@@ -1908,12 +1908,43 @@ impl SessionManager {
       )
     };
 
-    let specs = platform::parse_imported_cookies(
+    let mut specs = platform::parse_imported_cookies(
       raw_cookies,
       &default_host,
       &spec.cookie_hosts(),
       (now_ms() / 1000) as i64,
     )?;
+    if provider_id.is_xiaodou() {
+      // 导入前先验会话 Cookie：导出里没有 sessionid 等会话标记时
+      // 直接报错并列出已解析到的 Cookie 名，不写入、不静默报缺少。
+      let header = specs
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      let Some(session) = crate::protocol_xiaodou::extract_xiaodou_session(&header) else {
+        return Err(format!(
+          "{}。未写入，请重新导出后再导入",
+          crate::protocol_xiaodou::missing_xiaodou_session_message(&header)
+        ));
+      };
+      // 补齐 sessionid/sid_tt/sessionid_ss 三件套（同值）：导出常只带其一，
+      // 协议端与网页端认的名不完全一致，缺哪个补哪个。
+      for name in ["sessionid", "sid_tt", "sessionid_ss"] {
+        if !specs.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+          specs.push(platform::ImportedCookieSpec {
+            name: name.to_string(),
+            value: session.clone(),
+            domain: ".doubao.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: None,
+            max_age_secs: Some(30 * 86_400),
+          });
+        }
+      }
+    }
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
     eprintln!(
       "[cookie-import] provider={} count={} cookies={:?}",

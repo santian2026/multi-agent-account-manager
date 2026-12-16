@@ -35,21 +35,97 @@ pub struct XiaodouAccountStatus {
   pub quota_detail: Option<QuotaDetail>,
 }
 
+/// 豆包登录会话 Cookie 名（按优先级）。sessionid 是 HttpOnly，
+/// 部分导出工具只导出非 HttpOnly Cookie 时只剩 sid_guard / sid_ucp_v1 /
+/// multi_sids 等同源会话标记，只认 sessionid/sid_tt/sessionid_ss 会误报
+/// 「缺少登录 Cookie」。sid_guard 形如 token|时间戳|…，multi_sids 形如
+/// uid:token|uid2:token2，取其中的 token 段。服务端仍会验活，
+/// 放宽识别不会把假登录态当真。
+const XIAODOU_SESSION_KEYS: &[&str] = &[
+  "sessionid",
+  "sid_tt",
+  "sessionid_ss",
+  "sid_ucp_v1",
+  "ssid_ucp_v1",
+  "sid_guard",
+  "multi_sids",
+  "session_id",
+];
+
+fn clean_session_value(raw: &str) -> Option<String> {
+  let decoded = raw
+    .trim()
+    .trim_matches('"')
+    .trim()
+    .replace("%7C", "|")
+    .replace("%7c", "|")
+    .replace("%3A", ":")
+    .replace("%3a", ":");
+  // multi_sids: uid:token|uid2:token2 -> token；sid_guard: token|ts|.. -> token
+  let first = decoded.split('|').next().unwrap_or("").trim();
+  let token = match first.rsplit_once(':') {
+    Some((uid, tok))
+      if !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && !tok.trim().is_empty() =>
+    {
+      tok.trim()
+    }
+    _ => first,
+  };
+  if token.is_empty()
+    || token.eq_ignore_ascii_case("null")
+    || token.eq_ignore_ascii_case("undefined")
+  {
+    None
+  } else {
+    Some(token.to_string())
+  }
+}
+
 pub fn extract_xiaodou_session(cookie_header: &str) -> Option<String> {
-  for key in ["sessionid", "sid_tt", "sessionid_ss"] {
-    for part in cookie_header.split(';') {
-      let trimmed = part.trim();
+  for key in XIAODOU_SESSION_KEYS {
+    for part in cookie_header.split([';', '\n', '\r']) {
+      let trimmed = part.trim().trim_start_matches("Cookie:").trim();
       if let Some((k, v)) = trimmed.split_once('=') {
         if k.trim().eq_ignore_ascii_case(key) {
-          let val = v.trim().trim_matches('"').trim();
-          if !val.is_empty() {
-            return Some(val.to_string());
+          if let Some(val) = clean_session_value(v) {
+            return Some(val);
           }
         }
       }
     }
   }
   None
+}
+
+/// 已读到的 Cookie 名清单（只记名不记值），供「缺少登录 Cookie」报错定位：
+/// 导出里到底有没有 sessionid，一眼能看清，不用再猜。
+pub fn xiaodou_cookie_names(cookie_header: &str) -> Vec<String> {
+  let mut names: Vec<String> = Vec::new();
+  for part in cookie_header.split([';', '\n', '\r']) {
+    if let Some((k, _)) = part.trim().split_once('=') {
+      let name = k.trim().trim_start_matches("Cookie:").trim().to_string();
+      if !name.is_empty() && !names.contains(&name) {
+        names.push(name);
+      }
+    }
+  }
+  names.truncate(40);
+  names
+}
+
+pub fn missing_xiaodou_session_message(cookie_header: &str) -> String {
+  let names = xiaodou_cookie_names(cookie_header);
+  if names.is_empty() {
+    "缺少小豆（豆包）登录 Cookie（未读到任何 Cookie）".to_string()
+  } else {
+    format!(
+      "缺少小豆（豆包）登录 Cookie（已读到 {} 个 Cookie 名：{}；导出里需含 sessionid，请确认 Chrome 已登录豆包后重新 Copy 全部 Cookie）",
+      names.len(),
+      names.join(",")
+    )
+  }
 }
 
 fn common_headers(cookie_header: &str, content_type: &str, accept: &str, ua: &str) -> HeaderMap {
@@ -331,7 +407,7 @@ pub async fn fetch_account_status(
   cookie_header: &str,
 ) -> ProtocolOutcome<XiaodouAccountStatus> {
   if extract_xiaodou_session(cookie_header).is_none() {
-    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+    return ProtocolOutcome::NeedsAuth(missing_xiaodou_session_message(cookie_header));
   }
   let client = match build_protocol_http_client(proxy_url, 15) {
     Ok(c) => c,
@@ -1149,7 +1225,7 @@ pub async fn send_and_stream_reply(
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if extract_xiaodou_session(cookie_header).is_none() {
-    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+    return ProtocolOutcome::NeedsAuth(missing_xiaodou_session_message(cookie_header));
   }
   let client = match build_protocol_http_client(proxy_url, 120) {
     Ok(c) => c,
@@ -2121,6 +2197,22 @@ mod tests {
       Some("sid_456".to_string())
     );
     assert_eq!(extract_xiaodou_session("ttwid=abc; foo=bar"), None);
+    // 导出缺 sessionid 时的同源会话标记也要认
+    assert_eq!(
+      extract_xiaodou_session("hook_slardar_session_id=x; sid_guard=tok123|1790000000|2592000|abc"),
+      Some("tok123".to_string())
+    );
+    assert_eq!(
+      extract_xiaodou_session("multi_sids=54349476678044:tokA%7C4078508724201433:tokB"),
+      Some("tokA".to_string())
+    );
+    assert_eq!(
+      extract_xiaodou_session("sid_ucp_v1=ucp_tok; ttwid=abc"),
+      Some("ucp_tok".to_string())
+    );
+    assert_eq!(extract_xiaodou_session("sessionid=null; sid_tt="), None);
+    assert!(missing_xiaodou_session_message("ttwid=abc; hook_slardar_session_id=x")
+      .contains("hook_slardar_session_id"));
   }
 
   #[test]

@@ -2554,10 +2554,29 @@ pub fn parse_imported_cookies(
       let Some(obj) = item.as_object() else {
         continue;
       };
-      let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+      let get_ci = |keys: &[&str]| {
+        keys.iter().find_map(|k| obj.get(*k)).or_else(|| {
+          obj.iter().find_map(|(k, v)| {
+            keys.iter()
+              .any(|want| k.eq_ignore_ascii_case(want))
+              .then_some(v)
+          })
+        })
+      };
+      let Some(name) = get_ci(&["name"]).and_then(|v| v.as_str()) else {
         continue;
       };
-      let Some(value) = obj.get("value").and_then(|v| v.as_str()) else {
+      let value_owned;
+      let Some(value) = (match get_ci(&["value"]) {
+        Some(v) => match v.as_str() {
+          Some(text) => Some(text),
+          None => {
+            value_owned = v.as_i64().map(|n| n.to_string());
+            value_owned.as_deref()
+          }
+        },
+        None => None,
+      }) else {
         continue;
       };
       let exp_val = obj
@@ -2575,13 +2594,13 @@ pub fn parse_imported_cookies(
       } else {
         None
       };
-      let domain = obj.get("domain").and_then(|v| v.as_str());
+      let domain = get_ci(&["domain", "host"]).and_then(|v| v.as_str());
       let domain_cookie = obj
         .get("hostOnly")
         .or_else(|| obj.get("host_only"))
         .and_then(|v| v.as_bool())
         .map(|host_only| !host_only);
-      let path = obj.get("path").and_then(|v| v.as_str());
+      let path = get_ci(&["path"]).and_then(|v| v.as_str());
       let secure = obj.get("secure").and_then(|v| v.as_bool()).unwrap_or(true);
       let http_only = obj
         .get("httpOnly")
@@ -2612,7 +2631,7 @@ pub fn parse_imported_cookies(
     }
   } else {
     let has_netscape_tabs = raw.lines().any(|line| {
-      let l = line.trim_start_matches(' ');
+      let l = line.trim_start_matches([' ', '\t', '\u{feff}']);
       if l.is_empty() {
         return false;
       }
@@ -2625,7 +2644,7 @@ pub fn parse_imported_cookies(
 
     if has_netscape_tabs {
       for line in raw.lines() {
-        let l = line.trim_start_matches(' ');
+        let l = line.trim_start_matches([' ', '\t', '\u{feff}']);
         if l.is_empty() {
           continue;
         }
@@ -2645,7 +2664,7 @@ pub fn parse_imported_cookies(
         let domain_cookie = parts[1].trim().eq_ignore_ascii_case("true");
         let path = parts[2].trim();
         let secure = parts[3].trim().eq_ignore_ascii_case("true") || parts[3].trim() == "1";
-        let expiry = parts[4].trim().parse::<i64>().unwrap_or(0);
+        let expiry = parts[4].trim().parse::<f64>().map(|v| v as i64).unwrap_or(0);
         if expiry > 0 && expiry <= now_secs {
           continue;
         }
@@ -2654,8 +2673,8 @@ pub fn parse_imported_cookies(
         } else {
           None
         };
-        let name = parts[5];
-        let value = parts[6];
+        let name = parts[5].trim();
+        let value = parts[6].trim_end_matches(['\r', '\n']);
         push_validated_imported_cookie(
           &mut out,
           &mut seen,
@@ -2673,7 +2692,51 @@ pub fn parse_imported_cookies(
         );
       }
     } else {
-      for segment in trimmed.split([';', '\r', '\n']) {
+      // 裸 sessionid 值（豆包）：用户只复制了 sessionid 的值也能导入，
+      // 补齐 sessionid/sid_tt/sessionid_ss 三件套（同值，服务端验活兜底）。
+      let bare = trimmed.trim_matches('"').trim();
+      if default_host.contains("doubao")
+        && !bare.contains('=')
+        && !bare.contains(char::is_whitespace)
+        && (16..=128).contains(&bare.len())
+        && bare.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+      {
+        for name in ["sessionid", "sid_tt", "sessionid_ss"] {
+          push_validated_imported_cookie(
+            &mut out,
+            &mut seen,
+            default_host,
+            allowed_hosts,
+            name,
+            bare,
+            Some(".doubao.com"),
+            Some(true),
+            Some("/"),
+            true,
+            true,
+            None,
+            Some(30 * 86_400),
+          );
+        }
+        return Ok(out);
+      }
+      // cURL 粘贴：抽 -H 'cookie: ...' 段再按 header 解析
+      let header_source: String = {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find("cookie:") {
+          let rest = &trimmed[pos + "cookie:".len()..];
+          rest
+            .trim_start()
+            .trim_start_matches(['\'', '"'])
+            .split(['\'', '"', '\n'])
+            .next()
+            .unwrap_or("")
+            .to_string()
+        } else {
+          trimmed.to_string()
+        }
+      };
+      for segment in header_source.split([';', '\r', '\n']) {
         let mut s = segment.trim();
         if s.is_empty() {
           continue;
@@ -5188,6 +5251,28 @@ mod tests {
     assert!(parsed[0].secure);
     assert!(parsed[0].http_only);
     assert_eq!(parsed[0].same_site.as_deref(), Some("lax"));
+  }
+
+  #[test]
+  fn parse_imported_cookies_doubao_netscape_and_bare_sessionid() {
+    let allowed = vec!["doubao.com".to_string()];
+    let now = 1_700_000_000i64;
+    // 豆包真实导出形态：#HttpOnly_ sessionid 在 .doubao.com，hook 在 www /chat
+    let netscape = format!(
+      "# Netscape HTTP Cookie File\n#HttpOnly_.doubao.com\tTRUE\t/\tTRUE\t{}.0\tsessionid\tabc123\nwww.doubao.com\tFALSE\t/chat\tFALSE\t0\thook_slardar_session_id\txyz\n",
+      now + 3600
+    );
+    let parsed = parse_imported_cookies(&netscape, "www.doubao.com", &allowed, now).unwrap();
+    assert!(parsed.iter().any(|c| c.name == "sessionid" && c.value == "abc123" && c.http_only));
+    assert!(parsed.iter().any(|c| c.name == "hook_slardar_session_id"));
+    // 裸 sessionid 值
+    let bare = parse_imported_cookies("0123456789abcdef0123456789abcdef", "www.doubao.com", &allowed, now).unwrap();
+    assert_eq!(bare.len(), 3);
+    assert!(bare.iter().all(|c| c.value == "0123456789abcdef0123456789abcdef"));
+    // JSON 大写键名
+    let json = r#"[{"Name":"sessionid","Value":"tok9","Domain":".doubao.com","Path":"/"}]"#;
+    let parsed_json = parse_imported_cookies(json, "www.doubao.com", &allowed, now).unwrap();
+    assert_eq!(parsed_json[0].name, "sessionid");
   }
 
   #[test]
