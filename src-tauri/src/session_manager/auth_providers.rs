@@ -515,17 +515,21 @@ impl SessionManager {
     uuid: &str,
     oauth_url: &str,
   ) {
-    {
+    let debounced = {
       let mut state = self.hark_login_state.lock().unwrap();
       let now = std::time::Instant::now();
       state.last_trigger.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
       if state.last_trigger.get(uuid).is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_millis(2500)) {
-        eprintln!("[hark-login] trigger debounced");
-        drop(state);
-        self.notice_hark_callback_issue(app, "Hark 登录已在打开中，请勿重复点击".to_string()).await;
-        return;
+        true
+      } else {
+        state.last_trigger.insert(uuid.to_string(), now);
+        false
       }
-      state.last_trigger.insert(uuid.to_string(), now);
+    };
+    if debounced {
+      eprintln!("[hark-login] trigger debounced");
+      self.notice_hark_callback_issue(app, "Hark 登录已在打开中，请勿重复点击".to_string()).await;
+      return;
     }
     let provider = url::Url::parse(oauth_url)
       .ok()
