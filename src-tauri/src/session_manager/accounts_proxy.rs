@@ -1731,6 +1731,11 @@ impl SessionManager {
     profile_dir: &Path,
     specs: &[platform::ImportedCookieSpec],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
+    // 豆包兜底落盘（见 save_xiaodou_cookie_specs）：先存再写 WebView，
+    // WebView 没落盘时读取走这份，不再报「未读到任何 Cookie」。
+    if key.provider_id.is_xiaodou() {
+      Self::save_xiaodou_cookie_specs(profile_dir, specs);
+    }
     #[cfg(target_os = "macos")]
     {
       let _ = (url, proxy_raw, profile_dir);

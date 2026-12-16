@@ -74,8 +74,40 @@ impl SessionManager {
       .await
   }
 
+  /// 豆包导入 Cookie 兜底落盘：WebView2 临时视图写入后关闭太快时，
+  /// Cookie 可能没落盘，回读为空报「未读到任何 Cookie」（0.8.8 实测）。
+  /// 导入时把 specs 存一份到账号 profile 目录，读取时 WebView 无会话
+  /// 就用这份。app-data 本就是本地明文区，与 WebView Cookie 同级。
+  pub(super) fn save_xiaodou_cookie_specs(
+    profile_dir: &Path,
+    specs: &[platform::ImportedCookieSpec],
+  ) {
+    if std::fs::create_dir_all(profile_dir).is_err() {
+      return;
+    }
+    if let Ok(text) = serde_json::to_string(specs) {
+      let _ = std::fs::write(profile_dir.join("xiaodou-cookies.json"), text);
+    }
+  }
+
+  fn load_xiaodou_cookie_header(profile_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(profile_dir.join("xiaodou-cookies.json")).ok()?;
+    let specs: Vec<platform::ImportedCookieSpec> = serde_json::from_str(&text).ok()?;
+    let header = specs
+      .into_iter()
+      .filter(|c| !c.name.trim().is_empty())
+      .map(|c| format!("{}={}", c.name.trim(), c.value))
+      .collect::<Vec<_>>()
+      .join("; ");
+    if header.trim().is_empty() {
+      None
+    } else {
+      Some(header)
+    }
+  }
+
   pub(super) async fn read_xiaodou_cookie_header_for_key(&self, app: &AppHandle, key: &AccountKey) -> Result<String, String> {
-    self
+    let header = self
       .read_multi_host_cookie_header(
         app,
         key,
@@ -86,6 +118,18 @@ impl SessionManager {
         ],
       )
       .await
+      .unwrap_or_default();
+    if crate::protocol_xiaodou::extract_xiaodou_session(&header).is_some() {
+      return Ok(header);
+    }
+    let profile_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.join("profiles").join(&key.uuid)
+    };
+    if let Some(saved) = Self::load_xiaodou_cookie_header(&profile_dir) {
+      return Ok(saved);
+    }
+    Ok(header)
   }
 
   pub(super) fn clear_pending_cue_login(&self, uuid: &str) {
