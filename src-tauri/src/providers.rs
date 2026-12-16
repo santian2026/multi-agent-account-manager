@@ -366,7 +366,7 @@ pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
         return None;
       }
       let origin = parsed.origin().ascii_serialization();
-      let mut allowed = vec![host];
+      let mut allowed = vec![host.clone()];
       for extra in &rec.allowed_hosts {
         let clean = extra
           .trim()
