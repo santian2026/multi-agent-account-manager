@@ -1386,28 +1386,31 @@
 
   #[test]
   fn auth_updated_timestamp_prevents_stale_overwrite() {
-    let mut local_newer = make_test_account(ProviderId::muse(), "11111111-1111-4111-8111-111111111111", "a@b.com");
-    local_newer.auth_state = AuthState::Authenticated;
-    local_newer.auth_updated_at_ms = 2_000_000;
+    use AuthState::{Authenticated, LoggedOut, Unknown};
+    let accept = SessionManager::sync_should_accept_cookie;
 
-    let incoming_older_ts = 1_500_000u64;
-    let accept_older = local_newer.auth_state != AuthState::Authenticated
-      || incoming_older_ts > local_newer.auth_updated_at_ms
-      || (incoming_older_ts == 0 && local_newer.auth_updated_at_ms == 0);
-    assert!(!accept_older);
+    // 本地已登录且更新：旧同步不覆盖，新同步才接受。
+    assert!(!accept(Authenticated, 2_000_000, 1_500_000));
+    assert!(accept(Authenticated, 2_000_000, 2_500_000));
+    assert!(!accept(Authenticated, 2_000_000, 2_000_000));
+    assert!(!accept(Authenticated, 2_000_000, 0));
 
-    let incoming_newer_ts = 2_500_000u64;
-    let accept_newer = local_newer.auth_state != AuthState::Authenticated
-      || incoming_newer_ts > local_newer.auth_updated_at_ms
-      || (incoming_newer_ts == 0 && local_newer.auth_updated_at_ms == 0);
-    assert!(accept_newer);
+    // 探针误判为 Unknown/LoggedOut 但本地有登录记录：旧同步仍不覆盖，
+    // 不能靠状态翻案冲掉本地登录态。
+    assert!(!accept(Unknown, 2_000_000, 1_500_000));
+    assert!(!accept(LoggedOut, 2_000_000, 1_500_000));
+    assert!(accept(Unknown, 2_000_000, 2_500_000));
+    assert!(accept(LoggedOut, 2_000_000, 2_500_000));
 
-    let mut local_logged_out = make_test_account(ProviderId::hark(), "22222222-2222-4222-8222-222222222222", "c@d.com");
-    local_logged_out.auth_state = AuthState::LoggedOut;
-    local_logged_out.auth_updated_at_ms = 2_000_000;
-    let accept_recovery = local_logged_out.auth_state != AuthState::Authenticated
-      || incoming_older_ts > local_logged_out.auth_updated_at_ms;
-    assert!(accept_recovery);
+    // 双时间戳都为 0 无法证明同步更新：已有账号不覆盖，
+    // 仅明确未登录且无登录记录的占位账号可恢复。
+    assert!(!accept(Authenticated, 0, 0));
+    assert!(!accept(Unknown, 0, 0));
+    assert!(accept(LoggedOut, 0, 0));
+
+    // 本地无登录记录、同步带时间戳：正常恢复登录态。
+    assert!(accept(Unknown, 0, 1_500_000));
+    assert!(accept(LoggedOut, 0, 1_500_000));
   }
 
   #[tokio::test]

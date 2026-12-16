@@ -329,6 +329,26 @@ impl SessionManager {
     }
   }
 
+  /// 同步登录态保护：本地已有账号只接受时间戳严格更新的同步登录态。
+  /// 本地已登录、或本地有登录记录（auth_updated_at_ms > 0，探针误判
+  /// LoggedOut/Unknown 时也算）时，旧同步数据（时间戳更旧/相等/为 0）
+  /// 一律不覆盖；双时间戳都为 0 无法证明同步数据更新，同样不覆盖
+  /// 已有账号，避免旧云端数据冲掉本地登录。新增账号不走此判断。
+  pub(super) fn sync_should_accept_cookie(
+    existing_state: AuthState,
+    existing_auth_updated_at_ms: u64,
+    incoming_auth_updated_at_ms: u64,
+  ) -> bool {
+    if incoming_auth_updated_at_ms > existing_auth_updated_at_ms {
+      return true;
+    }
+    // 本地从未记录过登录、且明确未登录时，才允许无时间戳的同步
+    // 登录态写入（占位账号首次恢复）；Authenticated/Unknown 不放行。
+    existing_auth_updated_at_ms == 0
+      && incoming_auth_updated_at_ms == 0
+      && existing_state == AuthState::LoggedOut
+  }
+
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -354,6 +374,7 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     )> = Vec::new();
     let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
+    let mut protected_cookie_accounts = 0usize;
 
     {
       let mut locked = self.inner.lock().await;
@@ -591,14 +612,28 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
-          let accept_cookie = existing.auth_state != AuthState::Authenticated
-            || incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-            || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0);
+          let accept_cookie = Self::sync_should_accept_cookie(
+            existing.auth_state,
+            existing.auth_updated_at_ms,
+            incoming.auth_updated_at_ms,
+          );
           if accept_cookie {
             accepted_cookie_ts.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
               incoming.auth_updated_at_ms,
             );
+          } else {
+            // 同步包带了该账号登录态但本地更新：跳过覆盖并计数提示，
+            // 让用户知道本地登录态被保护、没有被旧同步数据冲掉。
+            let key_str = format!("{}:{}", incoming.provider_id.as_str(), incoming.uuid);
+            let has_incoming_login = payload
+              .account_cookies
+              .get(&key_str)
+              .is_some_and(|specs| !specs.is_empty())
+              || payload.dot_oauth_credentials.contains_key(&key_str);
+            if has_incoming_login {
+              protected_cookie_accounts += 1;
+            }
           }
           if !incoming.alias.trim().is_empty() {
             existing.alias = incoming.alias.clone();
@@ -1244,6 +1279,12 @@ impl SessionManager {
         notice.push_str(&format!(
           "，{} 个账号登录态写入失败（{}）",
           skipped_cookie_accounts, reason
+        ));
+      }
+      if protected_cookie_accounts > 0 {
+        notice.push_str(&format!(
+          "，{} 个账号本地登录态较新，已跳过同步覆盖",
+          protected_cookie_accounts
         ));
       }
       locked.notice = Some(notice);
