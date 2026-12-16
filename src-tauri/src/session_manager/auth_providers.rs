@@ -61,7 +61,7 @@ impl SessionManager {
 
   pub(super) async fn read_cue_cookie_header_for_key(&self, app: &AppHandle, key: &AccountKey) -> Result<String, String> {
     let base_key = base_account_key(key);
-    self
+    let header = self
       .read_multi_host_cookie_header(
         app,
         &base_key,
@@ -72,26 +72,41 @@ impl SessionManager {
         ],
       )
       .await
+      .unwrap_or_default();
+    if crate::protocol_cue::extract_cue_token(&header).is_some() {
+      return Ok(header);
+    }
+    // Cue 与豆包同病：WebView 写入没落盘时回读为空、刚导入就掉线
+    // （0.8.9 实测）。导入时兜底落盘的那份在这里接上。
+    let profile_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.join("profiles").join(&base_key.uuid)
+    };
+    if let Some(saved) = Self::load_cookie_header_file(&profile_dir, "cue-cookies.json") {
+      return Ok(saved);
+    }
+    Ok(header)
   }
 
   /// 豆包导入 Cookie 兜底落盘：WebView2 临时视图写入后关闭太快时，
   /// Cookie 可能没落盘，回读为空报「未读到任何 Cookie」（0.8.8 实测）。
   /// 导入时把 specs 存一份到账号 profile 目录，读取时 WebView 无会话
   /// 就用这份。app-data 本就是本地明文区，与 WebView Cookie 同级。
-  pub(super) fn save_xiaodou_cookie_specs(
+  pub(super) fn save_cookie_specs_file(
     profile_dir: &Path,
+    file_name: &str,
     specs: &[platform::ImportedCookieSpec],
   ) {
     if std::fs::create_dir_all(profile_dir).is_err() {
       return;
     }
     if let Ok(text) = serde_json::to_string(specs) {
-      let _ = std::fs::write(profile_dir.join("xiaodou-cookies.json"), text);
+      let _ = std::fs::write(profile_dir.join(file_name), text);
     }
   }
 
-  fn load_xiaodou_cookie_header(profile_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(profile_dir.join("xiaodou-cookies.json")).ok()?;
+  fn load_cookie_header_file(profile_dir: &Path, file_name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(profile_dir.join(file_name)).ok()?;
     let specs: Vec<platform::ImportedCookieSpec> = serde_json::from_str(&text).ok()?;
     let header = specs
       .into_iter()
@@ -126,7 +141,7 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       locked.app_data_dir.join("profiles").join(&key.uuid)
     };
-    if let Some(saved) = Self::load_xiaodou_cookie_header(&profile_dir) {
+    if let Some(saved) = Self::load_cookie_header_file(&profile_dir, "xiaodou-cookies.json") {
       return Ok(saved);
     }
     Ok(header)

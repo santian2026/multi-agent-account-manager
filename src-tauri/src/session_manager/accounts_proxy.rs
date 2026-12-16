@@ -1731,10 +1731,12 @@ impl SessionManager {
     profile_dir: &Path,
     specs: &[platform::ImportedCookieSpec],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
-    // 豆包兜底落盘（见 save_xiaodou_cookie_specs）：先存再写 WebView，
-    // WebView 没落盘时读取走这份，不再报「未读到任何 Cookie」。
+    // 豆包/Cue 兜底落盘（见 save_cookie_specs_file）：先存再写 WebView，
+    // WebView 没落盘时读取走这份，不再报「未读到任何 Cookie」或刚导入就掉线。
     if key.provider_id.is_xiaodou() {
-      Self::save_xiaodou_cookie_specs(profile_dir, specs);
+      Self::save_cookie_specs_file(profile_dir, "xiaodou-cookies.json", specs);
+    } else if key.provider_id.is_cue() {
+      Self::save_cookie_specs_file(profile_dir, "cue-cookies.json", specs);
     }
     #[cfg(target_os = "macos")]
     {
