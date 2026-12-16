@@ -287,8 +287,11 @@ async fn cue_rpc_post(
 
   let status = resp.status();
   let text = resp.text().await.unwrap_or_default();
-  if status.as_u16() == 401 || status.as_u16() == 403 {
+  if status.as_u16() == 401 {
     return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+  }
+  if matches!(status.as_u16(), 403 | 429) || status.is_server_error() {
+    return ProtocolOutcome::FallbackWebView(format!("Cue 会话检查被限流/风控 (HTTP {})，未判定登出", status.as_u16()));
   }
 
   let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);

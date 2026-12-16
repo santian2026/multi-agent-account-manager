@@ -2098,7 +2098,7 @@ pub async fn write_macos_cookies_to_store(
       let cookie_store = unsafe { store.httpCookieStore() };
 
       let mut ns_cookies = Vec::with_capacity(specs_owned.len());
-      let mut _replace_conflicts = Vec::new();
+      let mut replace_conflicts = Vec::new();
       for spec in &specs_owned {
         let name = NSString::from_str(&spec.name);
         let value = NSString::from_str(&spec.value);
@@ -2114,7 +2114,7 @@ pub async fn write_macos_cookies_to_store(
             && candidate.domain.eq_ignore_ascii_case(&opposite_domain)
             && candidate.path == spec.path
         }) {
-          _replace_conflicts.push((spec.name.clone(), opposite_domain, spec.path.clone()));
+          replace_conflicts.push((spec.name.clone(), opposite_domain, spec.path.clone()));
         }
 
         let props: objc2::rc::Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
@@ -2413,7 +2413,8 @@ fn push_validated_imported_cookie(
   {
     return;
   }
-  if raw_value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+  if raw_value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0 | b';')) {
+    eprintln!("[cookie-import] dropped cookie illegal value chars");
     return;
   }
   let value = raw_value.to_string();
@@ -2426,7 +2427,7 @@ fn push_validated_imported_cookie(
   let check_host = domain.trim_start_matches('.');
   let parent_of_default = default_clean
     .split_once('.')
-    .is_some_and(|(_, parent)| check_host == parent);
+    .is_some_and(|(_, parent)| parent.contains('.') && check_host == parent);
   if check_host.is_empty()
     || (!crate::providers::host_matches(check_host, &default_clean)
       && !parent_of_default

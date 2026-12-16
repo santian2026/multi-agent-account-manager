@@ -161,8 +161,11 @@ pub async fn auth_check(
   };
   let status = resp.status().as_u16();
   let body_text = resp.text().await.unwrap_or_default();
-  if status == 401 || status == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if matches!(status, 403 | 429) || status >= 500 {
+    return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权被限流/风控 (HTTP {status})，未判定登出"));
   }
   if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
@@ -5209,8 +5212,11 @@ pub async fn resolve_approval_and_resume(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 提交审批失败: {e}")),
   };
-  if status == 401 || status == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if matches!(status, 403 | 429) || status >= 500 {
+    return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权被限流/风控 (HTTP {status})，未判定登出"));
   }
   if !(200..300).contains(&status) && !matches!(status, 404 | 409 | 410) {
     return ProtocolOutcome::FallbackWebView(format!("Muse 审批提交返回 HTTP {status}: {resp_val}"));

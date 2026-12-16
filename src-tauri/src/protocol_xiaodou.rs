@@ -349,8 +349,11 @@ pub async fn fetch_account_status(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("小豆身份校验请求失败: {e}")),
   };
   let status = resp.status().as_u16();
-  if status == 401 || status == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth(format!("小豆登录态已失效 (HTTP {status})"));
+  }
+  if matches!(status, 403 | 429) || status >= 500 {
+    return ProtocolOutcome::FallbackWebView(format!("小豆身份校验被限流/风控 (HTTP {status})，未判定登出"));
   }
   let info_val: Value = match resp.json().await {
     Ok(v) => v,

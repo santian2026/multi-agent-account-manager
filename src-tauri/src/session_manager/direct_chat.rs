@@ -177,10 +177,21 @@ impl SessionManager {
         bound_thread_url,
       )
     };
-    let cookie_header = self
-      .read_protocol_cookie_header_for_key(app, &key)
-      .await
-      .unwrap_or_default();
+    let cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
+      Ok(h) => h,
+      Err(err) => {
+        // 读取失败 != 未登录，保留原状态
+        eprintln!("[login] cookie read failed provider={} err={err}", key.provider_id.as_str());
+        let mut locked = self.inner.lock().await;
+        if emit_notice {
+          locked.notice = Some(format!("读取登录 Cookie 失败，未判定登出：{err}"));
+        }
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+    };
 
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -231,7 +242,16 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           Ok(snap)
         }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(format!("登录状态刷新需要确认：{}", approval.summary));
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
       }
     } else if key.provider_id.is_muse() {
       match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -281,7 +301,16 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           Ok(snap)
         }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(format!("登录状态刷新需要确认：{}", approval.summary));
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
       }
     } else if key.provider_id.is_xiaodou() {
       match crate::protocol_xiaodou::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -332,7 +361,16 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           Ok(snap)
         }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(format!("登录状态刷新需要确认：{}", approval.summary));
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
       }
     } else if key.provider_id.is_dot() {
       match crate::protocol_dot::resolve_session_info(
@@ -397,7 +435,16 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           Ok(snap)
         }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(format!("登录状态刷新需要确认：{}", approval.summary));
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
       }
     } else if key.provider_id.is_cue() {
       self.refresh_cue_account_status(app, &key.uuid).await

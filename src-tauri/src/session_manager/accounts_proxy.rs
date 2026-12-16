@@ -1895,8 +1895,7 @@ impl SessionManager {
         .ok_or_else(|| "服务入口域名无效".to_string())?
         .to_string();
       let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)
-        .ok()
-        .flatten()
+        .map_err(|e| format!("代理解析失败，已取消导入（不会直连）：{e}"))?
         .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
         .map(|u| u.to_string())
         .unwrap_or_default();
@@ -1940,13 +1939,16 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
           eprintln!("[cookie-import] hark session verify needs_auth: {msg}");
-          Some(format!("Hark Cookie 已写入但服务端不认（{msg}）：请在系统浏览器重新登录后重新导出 Cookie 再导入"))
+          // 坏 Cookie 不写入，避免覆盖现有可用登录态
+          return Err(format!("Hark Cookie 服务端不认，未写入（原登录态保留）：{msg}。请在系统浏览器重新登录后重新导出再导入"));
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
           eprintln!("[cookie-import] hark session verify fallback: {msg}");
           Some(format!("Hark Cookie 已写入，服务端验证未完成（{msg}），正在刷新页面确认"))
         }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => None,
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          Some(format!("Hark Cookie 已写入，需要确认：{}", approval.summary))
+        }
       }
     } else {
       None

@@ -134,6 +134,12 @@ pub struct ProviderSpec {
 impl ProviderSpec {
   pub fn cookie_hosts(&self) -> Vec<String> {
     let mut hosts = self.allowed_hosts.clone();
+    // Google/Apple 会话 cookie 在父域 .google.com/.apple.com，导入导出都要认
+    for (sub, parent) in [("accounts.google.com", "google.com"), ("appleid.apple.com", "apple.com"), ("idmsa.apple.com", "apple.com")] {
+      if hosts.iter().any(|h| h == sub) && !hosts.iter().any(|h| h == parent) {
+        hosts.push(parent.to_string());
+      }
+    }
     if Url::parse(&self.info.entry_url).is_ok_and(|url| url.host_str() == Some("gemini.google.com"))
       && !hosts.iter().any(|host| host == "google.com")
     {
@@ -198,7 +204,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "idmsa.apple.com".to_string(),
       ],
     },
-    builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com"]),
+    builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com", "accounts.google.com", "appleid.apple.com", "idmsa.apple.com", "github.com", "login.microsoftonline.com"]),
     builtin_web_provider(
       "grok",
       "Grok Bot",
@@ -362,13 +368,26 @@ pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
       let origin = parsed.origin().ascii_serialization();
       let mut allowed = vec![host];
       for extra in &rec.allowed_hosts {
-        let clean = extra.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !clean.is_empty() && !allowed.contains(&clean) {
+        let clean = extra
+          .trim()
+          .trim_start_matches("https://")
+          .trim_start_matches("http://")
+          .trim_start_matches("*.")
+          .trim_start_matches('.')
+          .split(['/', ':', '?', '#'])
+          .next()
+          .unwrap_or("")
+          .trim_end_matches('.')
+          .to_ascii_lowercase();
+        if !clean.is_empty() && clean.contains('.') && !allowed.contains(&clean) {
           allowed.push(clean);
         }
       }
-      if !allowed.iter().any(|h| h == "*") {
-        allowed.push("*".to_string());
+      // 不再无条件加 *：任意站不得留在账号容器内；父域 cookie 由 cookie_hosts/导入父域规则处理
+      if let Some((_, parent)) = host.split_once('.') {
+        if parent.contains('.') && !allowed.iter().any(|h| h == parent) {
+          allowed.push(parent.to_string());
+        }
       }
       let short_name = if rec.short_name.trim().is_empty() {
         rec.name.trim().to_string()

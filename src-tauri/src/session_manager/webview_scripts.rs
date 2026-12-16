@@ -799,7 +799,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               cache: 'no-store',
               headers: { Accept: 'application/json' }
             });
-            if (r2 && (r2.status === 401 || r2.status === 403)) {
+            if (r2 && r2.status === 401) {
               markAuthInvalid('auth_check_' + r2.status);
               return;
             }
@@ -834,7 +834,8 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
           const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
           if (!tok) {
-            markAuthInvalid('cue_no_token');
+            // HttpOnly cookie JS 看不见，不能判失效
+            authCheck.checkedAt = Date.now();
             return;
           }
           const r = await fetchFn.call(window, 'https://api.manus.im/user.v1.UserService/UserInfo', {
@@ -850,7 +851,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             },
             body: '{}'
           });
-          if (r && (r.status === 401 || r.status === 403)) {
+          if (r && r.status === 401) {
             markAuthInvalid('cue_userinfo_' + r.status);
             return;
           }
@@ -868,7 +869,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               markAuthOk();
               return;
             }
-            markAuthInvalid('cue_no_userid');
+            authCheck.checkedAt = Date.now(); // schema 变化不判失效
             return;
           }
           authCheck.checkedAt = Date.now();
@@ -878,7 +879,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             cache: 'no-store',
             headers: { Accept: 'application/json' }
           });
-          if (r && (r.status === 401 || r.status === 403)) {
+          if (r && r.status === 401) {
             markAuthInvalid('doubao_' + r.status);
             return;
           }
@@ -893,7 +894,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               markAuthOk();
               return;
             }
-            markAuthInvalid('doubao_unauth');
+            authCheck.checkedAt = Date.now(); // 字段变化不判失效
             return;
           }
           authCheck.checkedAt = Date.now();
@@ -903,7 +904,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             cache: 'no-store',
             headers: { Accept: 'application/json' }
           });
-          if (r && (r.status === 401 || r.status === 403)) {
+          if (r && r.status === 401) {
             markAuthInvalid('dot_' + r.status);
             return;
           }
@@ -1976,8 +1977,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       return r.width > 120 && r.height > 20;
     });
     if (isExternalLoginHost) {
-      if (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput()) {
-        return makeLoggedOut(false);
+      if (!isMetaAccountCenter && (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput())) {
+        return makeLoading(); // 外部 IdP 登录中，不清本账号状态
       }
       if (isMetaAccountCenter && document.readyState !== 'loading') {
         const metaBodyText = (document.body && document.body.innerText) || '';
@@ -2038,23 +2039,22 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
       if (path === '/' || path === '') {
         if (!hasCueTok) {
-          location.replace('/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=' + encodeURIComponent('https://cue.im/login-success?desktopAgents=1&agentsScheme=cue'));
-          return makeLoggedOut(false);
+          return makeLoading(); // HttpOnly 不可见，先等待协议判定
         }
         location.replace('/login-success?desktopAgents=1&agentsScheme=cue');
         return makeLoading();
       }
       if (!hasCueTok && !/^\/(?:login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
-        return makeLoggedOut(false);
+        return makeLoading();
       }
     }
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return makeLoggedOut(false);
     }
     const bodyText = (document.body && document.body.innerText) || '';
-    const isDomLoginSuspected =
-      (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && (hasVisibleLoginInput() || hasFocusedInput)) ||
-      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
+    const isDomLoginSuspected = !(window.__maamAuthCheck && window.__maamAuthCheck.status === 'ok') && (
+      (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && hasVisibleLoginInput()) ||
+      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText)));
     if (isDomLoginSuspected) {
       if (host.endsWith('muse.ai')) {
         const acMuse = window.__maamAuthCheck;
@@ -2081,11 +2081,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       return makePageError('账号需安全验证或受限，请在右侧处理');
     }
     if (hasChatComposer && window.__maamAuthCheck && window.__maamAuthCheck.status === 'invalid') {
-      if (Date.now() - (window.__maamAuthCheck.checkedAt || 0) > 5000) {
-        window.__maamAuthCheck.status = 'ok';
-        window.__maamAuthCheck.reason = '';
-        window.__maamAuthCheck.checkedAt = Date.now();
-      }
+      return makeLoggedOut(false); // 游客页也有输入框，服务端判失效为准
     }
     if (!hasChatComposer) {
       const ac = window.__maamAuthCheck;

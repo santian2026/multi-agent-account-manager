@@ -395,6 +395,7 @@ struct InnerState {
   dot_oauth_authorize_url: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
   xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
+  xiaodou_qr_tokens: HashMap<String, (String, u64)>,
   notice: Option<String>,
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -1094,6 +1095,7 @@ impl SessionManager {
         dot_oauth_authorize_url: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
+        xiaodou_qr_tokens: HashMap::new(),
         notice: loaded.startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
