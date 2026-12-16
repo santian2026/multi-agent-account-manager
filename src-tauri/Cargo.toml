@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 rust-version = "1.85"
 homepage = "https://diehao.ldjx7.qzz.io"

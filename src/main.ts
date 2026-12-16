@@ -5846,7 +5846,6 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
 }
 
 async function maybeAutoCheckForUpdates(): Promise<void> {
-  return; // self-built fork: in-app update check disabled
   if (updateState.checking || updateState.installing) return;
   const now = Date.now();
   if (updateState.lastCheckedAt === 0) {
