@@ -433,6 +433,25 @@ fn emit_progress(
 }
 
 #[cfg(desktop)]
+const UPDATE_MIRROR_PREFIXES: &[&str] = &[
+  "https://gh-proxy.com/",
+  "https://ghfast.top/",
+  "https://mirror.ghproxy.com/",
+];
+
+#[cfg(desktop)]
+fn update_candidate_urls(url: &str, has_sha256: bool) -> Vec<String> {
+  let mut urls = vec![url.to_string()];
+  // 镜像只在有 SHA-256 强校验时启用，内容被篡改会被校验拦下。
+  if has_sha256 {
+    for prefix in UPDATE_MIRROR_PREFIXES {
+      urls.push(format!("{prefix}{url}"));
+    }
+  }
+  urls
+}
+
+#[cfg(desktop)]
 async fn download_to_updates_cache(
   app: &AppHandle,
   url: &str,
@@ -440,7 +459,6 @@ async fn download_to_updates_cache(
   filename: &str,
   user_agent: &str,
 ) -> Result<(std::path::PathBuf, u64), String> {
-  use sha2::{Digest, Sha256};
   use std::io::Write;
   use tauri::Manager;
 
@@ -465,88 +483,158 @@ async fn download_to_updates_cache(
     }
   }
 
+  // 断点续传：保留 .part，失败重试时用 Range 接着下，不再删掉重来。
   let part_path = updates_dir.join(format!("{filename}.part"));
-  let _ = std::fs::remove_file(&part_path);
+  let candidates = update_candidate_urls(url, expected_hex.is_some());
+  // 不设整包总超时（慢线路 21MB 也能下完），只靠连接超时+单块空闲超时判死。
+  let client = crate::platform::new_reqwest_client_builder()
+    .user_agent(user_agent)
+    .connect_timeout(std::time::Duration::from_secs(15))
+    .redirect(reqwest::redirect::Policy::limited(10))
+    .build()
+    .map_err(|e| format!("创建网络客户端失败: {e}"))?;
 
-  emit_progress(app, "downloading", 0, None, Some(0), "正在连接下载服务器...");
+  const MAX_ATTEMPTS: usize = 12;
+  let mut last_error = String::from("下载更新包失败");
+  let mut known_total: Option<u64> = None;
 
-  let client = build_http_client(user_agent, 600)?;
-  let mut resp = client
-    .get(url)
-    .send()
-    .await
-    .map_err(|e| format!("下载更新包失败: {e}"))?;
+  for attempt in 0..MAX_ATTEMPTS {
+    let candidate = &candidates[attempt % candidates.len()];
+    let via_mirror = attempt % candidates.len() != 0;
+    let resume_from = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let label = if attempt == 0 {
+      "正在连接下载服务器...".to_string()
+    } else if via_mirror {
+      format!("直连不稳，切换备用镜像重试（第 {} 次）...", attempt + 1)
+    } else {
+      format!("连接中断，断点续传重试（第 {} 次）...", attempt + 1)
+    };
+    emit_progress(app, "downloading", resume_from, known_total, None, &label);
 
-  if resp.url().scheme() != "https" {
-    return Err("下载响应重定向到了非 HTTPS 地址".to_string());
-  }
-  if !resp.status().is_success() {
-    return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
-  }
-
-  let total = resp.content_length().filter(|&n| n > 0);
-  let mut file =
-    std::fs::File::create(&part_path).map_err(|e| format!("创建临时更新文件失败: {e}"))?;
-  let mut hasher = Sha256::new();
-  let mut downloaded: u64 = 0;
-  let mut last_emit = std::time::Instant::now();
-  let mut last_percent: Option<u8> = None;
-
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("读取下载数据失败: {e}")
-    })?
-  {
-    file.write_all(&chunk).map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("写入临时更新文件失败: {e}")
-    })?;
-    hasher.update(&chunk);
-    downloaded = downloaded.saturating_add(chunk.len() as u64);
-
-    let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-    if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
-      last_emit = std::time::Instant::now();
-      last_percent = pct;
-      emit_progress(app, "downloading", downloaded, total, pct, "正在下载更新包...");
+    let mut req = client.get(candidate.as_str());
+    if resume_from > 0 {
+      req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
     }
+    let mut resp = match tokio::time::timeout(std::time::Duration::from_secs(30), req.send()).await {
+      Ok(Ok(r)) => r,
+      Ok(Err(e)) => {
+        last_error = format!("下载更新包失败: {e}");
+        tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt as u64 + 1))).await;
+        continue;
+      }
+      Err(_) => {
+        last_error = "下载更新包失败: 连接超时".to_string();
+        continue;
+      }
+    };
+
+    if resp.url().scheme() != "https" {
+      last_error = "下载响应重定向到了非 HTTPS 地址".to_string();
+      continue;
+    }
+    let status = resp.status().as_u16();
+    if status == 416 && resume_from > 0 {
+      // 已下满或偏移失效：交给下面校验，校验不过再清掉重下。
+      break;
+    }
+    if status != 200 && status != 206 {
+      last_error = format!("下载更新包失败（HTTP {status}）");
+      tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt as u64 + 1))).await;
+      continue;
+    }
+    // 服务器忽略 Range 返回 200 时必须从头写，避免拼接损坏。
+    let append = status == 206 && resume_from > 0;
+    let mut downloaded: u64 = if append { resume_from } else { 0 };
+    if let Some(len) = resp.content_length().filter(|&n| n > 0) {
+      known_total = Some(downloaded.saturating_add(len));
+    }
+    let mut file = match if append {
+      std::fs::OpenOptions::new().append(true).open(&part_path)
+    } else {
+      std::fs::File::create(&part_path)
+    } {
+      Ok(f) => f,
+      Err(e) => return Err(format!("创建临时更新文件失败: {e}")),
+    };
+
+    let mut stream_error: Option<String> = None;
+    let mut last_emit = std::time::Instant::now();
+    let mut last_percent: Option<u8> = None;
+    loop {
+      match tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk()).await {
+        Ok(Ok(Some(chunk))) => {
+          if let Err(e) = file.write_all(&chunk) {
+            return Err(format!("写入临时更新文件失败: {e}"));
+          }
+          downloaded = downloaded.saturating_add(chunk.len() as u64);
+          let pct = known_total.map(|t| ((downloaded.saturating_mul(100)) / t.max(1)).min(100) as u8);
+          if last_emit.elapsed() >= std::time::Duration::from_millis(150)
+            || (pct.is_some() && pct != last_percent)
+          {
+            last_emit = std::time::Instant::now();
+            last_percent = pct;
+            let msg = if via_mirror { "正在通过备用镜像下载更新包..." } else { "正在下载更新包..." };
+            emit_progress(app, "downloading", downloaded, known_total, pct, msg);
+          }
+        }
+        Ok(Ok(None)) => break,
+        Ok(Err(e)) => {
+          stream_error = Some(format!("读取下载数据失败: {e}"));
+          break;
+        }
+        Err(_) => {
+          stream_error = Some("读取下载数据失败: 30 秒无数据".to_string());
+          break;
+        }
+      }
+    }
+    let _ = file.flush();
+    drop(file);
+
+    if let Some(err) = stream_error {
+      last_error = err;
+      tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt as u64 + 1))).await;
+      continue;
+    }
+    if let Some(total) = known_total {
+      if downloaded < total {
+        last_error = format!("下载不完整（{downloaded}/{total} 字节），续传中");
+        continue;
+      }
+    }
+    // 完整下完，跳出重试做校验。
+    last_error.clear();
+    break;
   }
 
-  file.flush().map_err(|e| format!("刷新缓存失败: {e}"))?;
-  drop(file);
+  if !last_error.is_empty() && !part_path.is_file() {
+    return Err(format!("{last_error}。已保留断点，再次点更新会接着下"));
+  }
 
-  emit_progress(
-    app,
-    "verifying",
-    downloaded,
-    total.or(Some(downloaded)),
-    Some(100),
-    "正在校验更新包完整性...",
-  );
+  let downloaded = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+  emit_progress(app, "verifying", downloaded, known_total.or(Some(downloaded)), Some(100), "正在校验更新包完整性...");
 
-  let actual_hex = format!("{:x}", hasher.finalize());
   if let Some(want) = expected_hex {
+    let actual_hex = compute_file_sha256_hex(&part_path)
+      .map_err(|e| format!("读取更新包校验失败: {e}"))?;
     if actual_hex != want {
+      // 内容对不上才清断点，避免拿坏文件反复续。
       let _ = std::fs::remove_file(&part_path);
-      return Err("更新包 SHA-256 校验失败，请重试".to_string());
+      return Err("更新包 SHA-256 校验失败，已清除坏包，请重试".to_string());
     }
+  } else if !last_error.is_empty() {
+    return Err(format!("{last_error}。已保留断点，再次点更新会接着下"));
   }
 
   if dest_path.exists() {
     let _ = std::fs::remove_file(&dest_path);
   }
-  std::fs::rename(&part_path, &dest_path).map_err(|e| {
-    let _ = std::fs::remove_file(&part_path);
-    format!("保存更新包失败: {e}")
-  })?;
+  std::fs::rename(&part_path, &dest_path).map_err(|e| format!("保存更新包失败: {e}"))?;
 
   if let Ok(entries) = std::fs::read_dir(&updates_dir) {
     for entry in entries.flatten() {
       let p = entry.path();
-      if p != dest_path {
+      if p != dest_path && !p.to_string_lossy().ends_with(".part") {
         if p.is_dir() {
           let _ = std::fs::remove_dir_all(&p);
         } else {
@@ -1126,4 +1214,19 @@ pub async fn fetch_community_qr(force: bool) -> Result<CommunityQrInfo, String> 
   let mut guard = cache_lock.lock().await;
   *guard = Some((std::time::Instant::now(), info.clone()));
   Ok(info)
+}
+
+#[cfg(all(test, desktop))]
+mod update_download_tests {
+  use super::update_candidate_urls;
+
+  #[test]
+  fn mirrors_only_with_sha256() {
+    let url = "https://github.com/santian2026/multi-agent-account-manager/releases/download/v0.8.8/diehao-0.8.8-setup.exe";
+    assert_eq!(update_candidate_urls(url, false), vec![url.to_string()]);
+    let with = update_candidate_urls(url, true);
+    assert_eq!(with[0], url);
+    assert!(with.len() >= 3);
+    assert!(with[1..].iter().all(|u| u.ends_with(url)));
+  }
 }
